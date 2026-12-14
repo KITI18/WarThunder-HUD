@@ -45,8 +45,7 @@ War Thunder 화면 위에 투명한 그래픽 HUD를 띄워 주는 Windows 프�
 
 ## 백신 검사
 
-v1.0의 `WT_HUD.zip`을 VirusTotal에서 검사한 결과 백신 65개 중 0개가 위험으로 표시했습니다.
-(SHA-256 `99d1fd00100ee9c1b92b9a629b2e9634d8311921d01377e3c8f7ed524d5250e0`)
+배포 직전 빌드의 `WT_HUD.zip`을 VirusTotal에서 검사한 결과 백신 65개 중 0개가 위험으로 표시했습니다.
 
 ![VirusTotal 결과](virustotal.png)
 
