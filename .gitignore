@@ -1,0 +1,5 @@
+# 빌드 결과와 개인 파일은 올리지 않음
+*.exe
+*.log
+WT_HUD.ini
+WT_HUD_new.exe
