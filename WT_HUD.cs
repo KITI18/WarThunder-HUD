@@ -70,6 +70,10 @@ namespace WtHud
         public double Hdg = double.NaN, FuelTime = double.NaN, RangeKm = double.NaN, AbTime = double.NaN;
         // 미니맵에 보이는 적기: 내 기수 기준 방향(도, 시계방향) / 거리(km)
         public List<KeyValuePair<double, double>> Enemies = new List<KeyValuePair<double, double>>();
+        public List<KeyValuePair<double, double>> EnemyAi = new List<KeyValuePair<double, double>>();   // AI 적기 {방향, 거리 km} (링에 파랑)
+        public List<double[]> EnemyXY = new List<double[]>();
+        public List<double[]> MapObjXY = new List<double[]>();   // 지도 위 모든 표시 위치 (큰 지도 맞추기용)   // 적기 지도 위치 (0~1, 아래쪽 +y)
+        public double[] Grid;   // 지도 칸: {첫 세로줄 x, 첫 가로줄 y, 칸 폭, 칸 높이} (0~1 지도 좌표), 모르면 null
         // 게임이 준 값 그대로 (state / indicators), 그리고 계산한 값
         public Dictionary<string, double> Raw = new Dictionary<string, double>(), RawInd = new Dictionary<string, double>();
         public double Accel = double.NaN, Sep = double.NaN;
@@ -105,6 +109,7 @@ namespace WtHud
             d.Enemies.Add(new KeyValuePair<double, double>(40, 4.2));
             d.Enemies.Add(new KeyValuePair<double, double>(220, 11));
             d.Enemies.Add(new KeyValuePair<double, double>(95, 18));
+            d.EnemyAi.Add(new KeyValuePair<double, double>(300, 7.5));
             d.Missiles.Add(140); d.MissileR.Add(0.55); d.MissileAge.Add(0);
             d.RwrPlanes.Add(15); d.RwrPlanes.Add(300);
             d.VType = "rafale_c_f3";
@@ -129,6 +134,9 @@ namespace WtHud
         public int RX = 2009, RY = 672, RW = 415, RH = 404;
         public double RangeKm = 74;
         public volatile float SpanDeg = 70;   // 레이더 화면 좌우 끝 각도 (기체마다 다름)
+        long lastSpanRead = -100000, spanReadAt = -100000; float spanRead = float.NaN; int spanCand, spanCandN;
+        // 레이더 화면 왼쪽 위 숫자("120°" → 60)로 읽은 좌우 끝 각도. 최근 3초 안에 읽은 게 없으면 NaN
+        public float GetSpanRead() { lock (lk) return sw.ElapsedMilliseconds - spanReadAt < 3000 ? spanRead : float.NaN; }
         List<double[]> radar = new List<double[]>();
         int radarSeq; bool radarOk;
         double lockKm = double.NaN; long lockAt = -100000, lastLockScan = -100000;
@@ -157,6 +165,19 @@ namespace WtHud
         public List<double[]> GetRadar(out int seq, out bool ok)
         {
             lock (lk) { seq = radarSeq; ok = radarOk; return radar; }
+        }
+
+        // TWS 레이더가 훑는 범위 (레이더 화면의 격자 = 좌우, 왼쪽 "⊏" 괄호 = 위아래)
+        public volatile bool ScanOn;
+        double scanAz0, scanAz1, scanEl = double.NaN, scanElH = double.NaN, scanEq = double.NaN; long scanAt = -100000;
+        // 좌우 끝(도, 기수 기준), 위아래 가운데·높이(도). el 은 괄호를 못 찾으면 NaN. ageMs = 읽은 뒤 지난 시간
+        public void GetScan(out double az0, out double az1, out double el, out double elH, out long ageMs)
+        {
+            double eq; GetScan(out az0, out az1, out el, out elH, out eq, out ageMs);
+        }
+        public void GetScan(out double az0, out double az1, out double el, out double elH, out double eq, out long ageMs)
+        {
+            lock (lk) { az0 = scanAz0; az1 = scanAz1; el = scanEl; elH = scanElH; eq = scanEq; ageMs = sw.ElapsedMilliseconds - scanAt; }
         }
         readonly object lk = new object();
         readonly List<double[]> tracks = new List<double[]>(); // 미사일 [방향°, 마지막으로 본 시각 ms]
@@ -546,11 +567,37 @@ namespace WtHud
                         int[,] lum = RadarScope.Grab(RX, RY, RW, RH);
                         List<double[]> rd = RadarScope.Find(lum, RangeKm, SpanDeg, out ok);
                         PointF cp = PointF.Empty, op = PointF.Empty; bool cok = ok && CursorOn && RadarScope.FindCursor(lum, out cp), ook = ok && CursorOn && RadarScope.FindCircle(lum, out op);
+                        double sa0 = 0, sa1 = 0, sel = double.NaN, seh = double.NaN, seq = double.NaN;
+                        if (ScanOn && now - lastSpanRead > 700 && RH >= 380 && RH <= 430)
+                        {
+                            lastSpanRead = now;
+                            int[,] lab = RadarScope.Grab(RX - 80, RY + 2, 78, 32);
+                            string sp = LockReader.ReadDigits(lab, 0, 0, 78, 32);
+                            int sv;
+                            if (sp != null && int.TryParse(sp, out sv) && sv >= 40 && sv <= 240 && sv % 10 == 0)
+                            {
+                                // 3번 연속 같은 값일 때만 믿음
+                                if (sv == spanCand) spanCandN++; else { spanCand = sv; spanCandN = 1; }
+                                if (spanCandN >= 3) lock (lk) { spanRead = sv / 2f; spanReadAt = now; }
+                            }
+                        }
+                        bool sok = ScanOn && RadarScope.FindScanAz(lum, SpanDeg, out sa0, out sa1);   // 눈 덮인 산 위에서는 격자 검사(ok)가 실패해서 따로 봄
+                        if (sok)
+                        {
+                            const int LW = 34, LO = 4;   // 괄호는 레이더 화면 왼쪽 바깥 (기준 해상도 4~38 px)
+                            int[,] left = RadarScope.Grab(RX - LW - LO, RY, LW, RH);
+                            RadarScope.FindScanEl(lum, left, out sel, out seh, out seq);
+                        }
                         lock (lk)
                         {
                             radar = rd; radarOk = ok; radarSeq++;
                             if (cok) { cursorPt = cp; cursorAt = sw.ElapsedMilliseconds; }
                             if (ook) { circlePt = op; circleAt = sw.ElapsedMilliseconds; }
+                            if (sok)
+                            {
+                                scanAz0 = sa0; scanAz1 = sa1; scanAt = sw.ElapsedMilliseconds;
+                                scanEl = sel; scanElH = seh; scanEq = seq;
+                            }
                         }
                         // 락온 상자는 화면 어디든 나올 수 있어서 전체 화면을 0.3초마다 봄
                         if (now - lastLockScan >= 300)
@@ -826,8 +873,113 @@ namespace WtHud
     // 가로 = -70°~+70°, 세로 = 아래 0 km ~ 위 RangeKm. 3인칭 시점, 2560x1440 기준 위치.
     // 게임 오른쪽 위 나침반(기수 방향이 위)의 흰 시야 부채꼴 = 카메라가 보는 방향.
     // 2560x1440 기준 중심 (W-217, 199), 반지름 152. 높이에 비례해 줄임
-    static class ConeReader
+    // 3인칭 화면의 기수 방향 표시(빨간 꽃잎 4개 + 가운데 점) 찾기. 마우스 조준 원과는 선회 중에 따로 움직임 (2026-12-15 시험 비행에서 확인)
+    // 게임이 3인칭 화면에 그리는 레이더 표시: 파란 "—" (탐색 범위 위 변을 따라 안테나 좌우 위치로 움직임),
+    // 파란 "|" (오른 변을 따라 안테나 위아래 위치로 움직임). 2026-12-15 F-15EX 연속 캡처로 확인. 찾은 막대들의 {가운데 x, y, 길이, 기울기}
+    public static class GameMarks
     {
+        public static void Find(Bitmap b, float s, List<float[]> hor, List<float[]> ver)
+        {
+            BitmapData bd = b.LockBits(new Rectangle(0, 0, b.Width, b.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            int st = bd.Stride, W = b.Width, H = b.Height; byte[] px = new byte[st * H];
+            Marshal.Copy(bd.Scan0, px, 0, px.Length); b.UnlockBits(bd);
+            int d = Math.Max(4, (int)Math.Round(6 * s));
+            bool[] mh = new bool[W * H], mv = new bool[W * H];
+            for (int y = d; y < H - d; y++)
+                for (int x = d; x < W - d; x++)
+                {
+                    int o = y * st + x * 4; int B = px[o], G = px[o + 1], R = px[o + 2];
+                    if (B < 140 || B - R < 100) continue;
+                    int v = G + R;
+                    int ou = (y - d) * st + x * 4, od = (y + d) * st + x * 4, ol = o - d * 4, orr = o + d * 4;
+                    if (px[ou + 1] + px[ou + 2] - v >= 40 && px[od + 1] + px[od + 2] - v >= 40) mh[y * W + x] = true;
+                    if (px[ol + 1] + px[ol + 2] - v >= 40 && px[orr + 1] + px[orr + 2] - v >= 40) mv[y * W + x] = true;
+                }
+            Comp(mh, W, H, hor, (int)(45 * s), (int)(150 * s), (int)(30 * s), (int)(80 * s * s), true, px, st);
+            Comp(mv, W, H, ver, (int)(25 * s), (int)(120 * s), (int)(16 * s), (int)(35 * s * s), false, px, st);
+        }
+        static void Comp(bool[] m, int W, int H, List<float[]> outl, int l0, int l1, int w1, int nMin, bool horiz, byte[] px, int st)
+        {
+            int[] stk = new int[W * H]; bool[] seen = new bool[W * H];
+            for (int i = 0; i < W * H; i++)
+            {
+                if (!m[i] || seen[i]) continue;
+                int sp = 0; stk[sp++] = i; seen[i] = true;
+                int n = 0, x0 = W, x1 = 0, y0 = H, y1 = 0; double sx = 0, sy = 0, sxx = 0, sxy = 0, syy = 0, sR = 0, sG = 0, sB = 0;
+                while (sp > 0)
+                {
+                    int q = stk[--sp]; int x = q % W, y = q / W; n++;
+                    sx += x; sy += y; sxx += (double)x * x; syy += (double)y * y; sxy += (double)x * y;
+                    int po = y * st + x * 4; sB += px[po]; sG += px[po + 1]; sR += px[po + 2];
+                    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+                    for (int dy = -2; dy <= 2; dy++)   // 2 px 끊김은 이어 봄 (막대가 얼룩 위에서 조각남)
+                        for (int dx = -2; dx <= 2; dx++)
+                        {
+                            int xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= W || yy >= H) continue;
+                            int r = yy * W + xx; if (m[r] && !seen[r]) { seen[r] = true; stk[sp++] = r; }
+                        }
+                }
+                int len = horiz ? x1 - x0 + 1 : y1 - y0 + 1, wid = horiz ? y1 - y0 + 1 : x1 - x0 + 1;
+                if (n < nMin) continue;
+                if (len < l0 || len > l1 || wid > w1) continue;
+                double cx = sx / n, cy = sy / n, vxx = sxx / n - cx * cx, vyy = syy / n - cy * cy, vxy = sxy / n - cx * cy;
+                double ang = 0.5 * Math.Atan2(2 * vxy, vxx - vyy) * 180 / Math.PI;
+                double l2 = (vxx + vyy) / 2 - Math.Sqrt((vxx - vyy) * (vxx - vyy) / 4 + vxy * vxy);
+                if (Math.Sqrt(12 * Math.Max(0, l2)) > 9) continue;   // 굵으면 막대가 아님
+                outl.Add(new float[] { (float)cx, (float)cy, len, (float)ang });
+            }
+        }
+    }
+
+    public static class NoseReader
+    {
+        static bool Red(byte[] px, int o) { int bb = px[o], gg = px[o + 1], rr = px[o + 2]; return rr > 140 && rr - gg > 70 && rr - bb > 40 && gg < 110; }
+        static int Cnt(byte[] px, int stride, int w, int h, int x0, int y0, int x1, int y1)
+        {
+            int n = 0;
+            for (int y = Math.Max(0, y0); y <= Math.Min(h - 1, y1); y++)
+                for (int x = Math.Max(0, x0); x <= Math.Min(w - 1, x1); x++) if (Red(px, y * stride + x * 4)) n++;
+            return n;
+        }
+        // 찾으면 그림 안 좌표(x, y), 못 찾으면 false. s = 화면 높이 / 1440
+        public static bool Find(Bitmap b, float s, out float fx, out float fy)
+        {
+            fx = fy = 0;
+            BitmapData bd = b.LockBits(new Rectangle(0, 0, b.Width, b.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            int stride = bd.Stride, w = b.Width, h = b.Height; byte[] px = new byte[stride * h];
+            Marshal.Copy(bd.Scan0, px, 0, px.Length); b.UnlockBits(bd);
+            int d0 = (int)Math.Round(11 * s), d1 = (int)Math.Round(18 * s), g0 = (int)Math.Round(6 * s), g1 = (int)Math.Round(9 * s), o0 = (int)Math.Round(21 * s), o1 = (int)Math.Round(26 * s);
+            int need = Math.Max(3, (int)Math.Round(5 * s));
+            int best = -1; double bx = 0, by = 0;
+            for (int y = d1; y < h - d1; y += 2)
+                for (int x = d1; x < w - d1; x += 2)
+                {
+                    if (!Red(px, y * stride + x * 4)) continue;
+                    if (Cnt(px, stride, w, h, x - 1, y - 1, x + 1, y + 1) < 5) continue;   // 가운데 점
+                    int up = Cnt(px, stride, w, h, x - 2, y - d1, x + 2, y - d0), dn = Cnt(px, stride, w, h, x - 2, y + d0, x + 2, y + d1);
+                    int lf = Cnt(px, stride, w, h, x - d1, y - 2, x - d0, y + 2), rt = Cnt(px, stride, w, h, x + d0, y - 2, x + d1, y + 2);
+                    if (up < need || dn < need || lf < need || rt < need) continue;
+                    // 점과 꽃잎 사이는 비어 있음, 꽃잎 바깥도 비어 있음 (마우스 조준 원·글자와 구별)
+                    int gap = Cnt(px, stride, w, h, x - 1, y - g1, x + 1, y - g0) + Cnt(px, stride, w, h, x - 1, y + g0, x + 1, y + g1)
+                            + Cnt(px, stride, w, h, x - g1, y - 1, x - g0, y + 1) + Cnt(px, stride, w, h, x + g0, y - 1, x + g1, y + 1);
+                    int outer = Cnt(px, stride, w, h, x - 1, y - o1, x + 1, y - o0) + Cnt(px, stride, w, h, x - 1, y + o0, x + 1, y + o1)
+                              + Cnt(px, stride, w, h, x - o1, y - 1, x - o0, y + 1) + Cnt(px, stride, w, h, x + o0, y - 1, x + o1, y + 1);
+                    if (gap > 3 || outer > 4) continue;
+                    int sc = up + dn + lf + rt - gap * 3 - outer * 2;
+                    if (sc > best) { best = sc; bx = x; by = y; }
+                }
+            if (best < 0) return false;
+            // 가운데 점의 무게중심
+            double sx = 0, sy = 0; int n = 0;
+            for (int y = (int)by - 3; y <= (int)by + 3; y++)
+                for (int x = (int)bx - 3; x <= (int)bx + 3; x++)
+                    if (x >= 0 && y >= 0 && x < w && y < h && Red(px, y * stride + x * 4)) { sx += x; sy += y; n++; }
+            fx = (float)(n > 0 ? sx / n : bx) + 0.5f; fy = (float)(n > 0 ? sy / n : by) + 0.5f;
+            return true;
+        }
+    }
+
+    static class ConeReader    {
         public static void Geometry(int W, int H, out float cx, out float cy, out float R)
         {
             float s = H / 1440f; cx = W - 217 * s; cy = 199 * s; R = 152 * s;
@@ -1012,6 +1164,159 @@ namespace WtHud
             return res;
         }
 
+        // TWS 훑는 범위 좌우: 격자 가로선은 레이더가 훑는 칸에만 그려짐 → 가로선의 왼쪽·오른쪽 끝 = 범위 끝.
+        // 돌려줌: 기수 기준 왼쪽 끝·오른쪽 끝(도). 가로선이 2줄 미만이면 false
+        public static bool FindScanAz(int[,] l, double spanDeg, out double az0, out double az1)
+        {
+            az0 = az1 = 0;
+            int W = l.GetLength(0), H = l.GetLength(1);
+            bool[,] m = Mask(l, 160, 30, 8);
+            List<int> xs0 = new List<int>(), xs1 = new List<int>();
+            int lastRow = -10;
+            for (int y = (int)(H * 0.08); y < (int)(H * 0.97); y++)
+            {
+                int bx0 = -1, bx1 = -1;
+                for (int x = 0; x < W; )
+                {
+                    if (!m[x, y]) { x++; continue; }
+                    int x0 = x; while (x < W && (m[x, y] || (x + 1 < W && m[x + 1, y]))) x++;   // 1칸 끊김은 이어 봄
+                    if (x - x0 >= W / 5 && x - x0 > bx1 - bx0) { bx0 = x0; bx1 = x - 1; }
+                }
+                if (bx0 < 0) continue;
+                if (y - lastRow > 3) { xs0.Add(bx0); xs1.Add(bx1); }   // 굵은 선은 한 줄로
+                lastRow = y;
+            }
+            if (xs0.Count < 2) return false;
+            xs0.Sort(); xs1.Sort();
+            double x0m = xs0[xs0.Count / 2], x1m = xs1[xs1.Count / 2] + 1;
+            az0 = -spanDeg + x0m / W * 2 * spanDeg;
+            az1 = -spanDeg + x1m / W * 2 * spanDeg;
+            return az1 - az0 >= 8;
+        }
+
+        // TWS 위아래 범위. 레이더 화면 왼쪽 끝 안쪽(어두운 바탕)에 있는 것을 읽음:
+        //  70° · -70° 눈금 = 긴 가로선 (기준 해상도 22 px), 범위 가운데 = 짧은 "=" 두 줄 (12~15 px).
+        // 높이는 바깥의 흰 "⊏" 괄호 길이로 (눈 덮인 산 위에서는 잘 안 보여서 못 찾으면 NaN)
+        // el = 괄호 가운데(범위 가운데), elH = 괄호 높이, eq = "=" 위치(안테나가 지금 훑는 줄이라 범위 안에서 위아래로 움직임). 못 찾은 값은 NaN
+        public static bool FindScanEl(int[,] scope, int[,] left, out double el, out double elH, out double eq)
+        {
+            el = elH = eq = double.NaN;
+            int W = scope.GetLength(0), H = scope.GetLength(1);
+            if (W < 24) return false;
+            const int Lit = 125;
+            int[] full = new int[H], shortL = new int[H], far = new int[H];
+            for (int y = 0; y < H; y++)
+            {
+                for (int x = 0; x < 22; x++) if (scope[x, y] > Lit) full[y]++;
+                for (int x = 0; x < 12; x++) if (scope[x, y] > Lit) shortL[y]++;
+                for (int x = 16; x < 22; x++) if (scope[x, y] > Lit) far[y]++;
+            }
+            // 눈금: 위쪽(15~35%)과 아래쪽(65~85%)에서 긴 가로선 가운데
+            // 위아래 눈금 간격은 기체가 달라도 같음: 0° = 화면 세로 가운데, 1° = 기준 해상도 약 1.47 px.
+            // 끝 눈금만 기체마다 다름 (F-15 ±70°, Su-30 +60°/-55° 등 — 2026-12-15 확인). 그래서 눈금 위치로 맞추지 않고 고정 비율로 씀
+            double zero = H * 0.50225, degPerPx = 140.0 / (H * 0.5095);
+            // "=" : 짧은 가로선 두 줄 (높이 2~8, 사이 1~5)
+            List<int[]> bands = new List<int[]>();
+            for (int y = (int)(H * 0.06); y < (int)(H * 0.95); )
+            {
+                if (!(shortL[y] >= 9 && far[y] <= 2)) { y++; continue; }
+                int y0 = y; while (y < H && shortL[y] >= 9 && far[y] <= 2) y++;
+                bands.Add(new int[] { y0, y - 1 });
+            }
+            double yc = double.NaN;
+            for (int i = 0; i + 1 < bands.Count; i++)
+            {
+                int h1 = bands[i][1] - bands[i][0] + 1, h2 = bands[i + 1][1] - bands[i + 1][0] + 1, gap = bands[i + 1][0] - bands[i][1] - 1;
+                if (h1 < 2 || h1 > 8 || h2 < 2 || h2 > 8 || gap < 1 || gap > 5) continue;
+                yc = (bands[i][0] + bands[i + 1][1]) / 2.0; break;
+            }
+            double by0 = 0, by1 = 0;
+            bool br = left != null && FindBracket(left, out by0, out by1);
+            if (br)
+            {
+                double h = Math.Max(3, by1 - by0 + 1 - 4) * degPerPx;   // 팔 두께(위아래 2 px씩)는 뺌
+                double c = (zero - (by0 + by1) / 2) * degPerPx;
+                if (h >= 8 && h <= 75 && Math.Abs(c) <= 70) { el = c; elH = h; }
+            }
+            if (!double.IsNaN(yc)) { double q = (zero - yc) * degPerPx; if (Math.Abs(q) <= 70) eq = q; }
+            return !double.IsNaN(el) || !double.IsNaN(eq);
+        }
+
+        static double TickCenter(int[] full, int y0, int y1)
+        {
+            int n = 0; double s = 0;
+            for (int y = Math.Max(0, y0); y < Math.Min(full.Length, y1); y++) if (full[y] >= 18) { n++; s += y; }
+            return n >= 1 && n <= 8 ? s / n : double.NaN;
+        }
+
+        // 바깥 흰 "⊏" 괄호: 세로 막대 + 위·아래 끝에서 오른쪽으로 뻗은 팔. 찾으면 위·아래 끝 줄
+        public static bool BrDbg;
+        public static bool FindBracket(int[,] l, out double y0o, out double y1o)
+        {
+            y0o = y1o = 0;
+            int W = l.GetLength(0), H = l.GetLength(1);
+            bool[,] m = Mask(l, 180, 12, 11);   // 괄호가 굵어서(4 px) 주변 평균을 넓게 봄 (눈 위에서도 잡히게)
+            int minLen = Math.Max(12, (int)(H * 0.03)), maxLen = (int)(H * 0.4);   // 위아래 10° 범위면 괄호가 17 px 정도
+            double best = 0; int by0 = 0, by1 = 0;
+            // 진짜 괄호: 세로 막대 + 위·아래 팔이 오른쪽 끝(레이더 화면 가장자리)까지 이어짐 + 안쪽은 비어 있음.
+            // 눈 덮인 산 무늬는 길어도 팔이 끊기거나 안쪽이 지저분해서 점수가 낮음 (가장 긴 것을 고르면 눈 무늬가 뽑혔음)
+            for (int x = 1; x < W - 6; x++)
+                for (int y = 0; y < H; )
+                {
+                    bool on = m[x, y] || m[x - 1, y];
+                    if (!on) { y++; continue; }
+                    int y0 = y; while (y < H && (m[x, y] || m[x - 1, y] || (y + 1 < H && (m[x, y + 1] || m[x - 1, y + 1])))) y++;
+                    int y1 = y - 1, len = y1 - y0 + 1;
+                    if (len < minLen || len > maxLen) continue;
+                    int top = 0, bot = 0, span = 0;
+                    for (int ax = x + 3; ax < W; ax++)
+                    {
+                        span++;
+                        bool t = false, b = false;
+                        for (int dy = -2; dy <= 3; dy++)
+                        {
+                            int ty = y0 + dy, byy = y1 - dy;
+                            if (ty >= 0 && ty < H && m[ax, ty]) t = true;
+                            if (byy >= 0 && byy < H && m[ax, byy]) b = true;
+                        }
+                        if (t) top++; if (b) bot++;
+                    }
+                    if (span < 4) continue;
+                    double armCov = Math.Min(top, bot) / (double)span;
+                    if (armCov < 0.7) continue;
+                    int inN = 0, inT = 0;
+                    for (int yy = y0 + 6; yy <= y1 - 6; yy++) for (int ax = x + 4; ax < W; ax++) { inT++; if (m[ax, yy]) inN++; }
+                    double inside = inT > 0 ? inN / (double)inT : 0;
+                    if (inside > 0.3) continue;
+                    double score = armCov * 2 - inside + Math.Min(len, 60) / 600.0;
+                    // 진짜 괄호는 아주 밝고(200 넘음) 곧음: 막대 2줄 넘게 위아래 끝까지 밝고, 위·아래 팔도 한 줄이 화면 가장자리까지 내내 밝음.
+                    // 눈 덮인 산 위에서는 눈 무늬가 짧은 괄호처럼 보여 이것으로 가름 (2026-12-15 F-15EX 시험 비행)
+                    int barCols = 0;
+                    for (int cx = Math.Max(0, x - 3); cx <= Math.Min(W - 1, x + 3); cx++)
+                    {
+                        int mn = 255; for (int yy = y0 + 2; yy <= y1 - 2; yy++) mn = Math.Min(mn, l[cx, yy]);
+                        if (mn >= 200) barCols++;
+                    }
+                    bool topOk = false, botOk = false;
+                    for (int dy = -2; dy <= 3; dy++)
+                    {
+                        int ty = y0 + dy, byy = y1 - dy, mt = 255, mb = 255;
+                        for (int ax = x + 3; ax < W; ax++) { mt = (ty >= 0 && ty < H) ? Math.Min(mt, l[ax, ty]) : 0; mb = (byy >= 0 && byy < H) ? Math.Min(mb, l[ax, byy]) : 0; }
+                        if (mt >= 200) topOk = true; if (mb >= 200) botOk = true;
+                    }
+                    // 막대 바로 왼쪽은 막대보다 어두워야 함 (구름·눈밭처럼 온통 하얀 곳 빼기)
+                    int lx = Math.Max(0, x - 6); double lm = 0, bm = 0; int ln = 0;
+                    for (int yy = y0 + 2; yy <= y1 - 2; yy++) { lm += l[lx, yy]; bm += l[x, yy]; ln++; }
+                    bool contrast = ln > 0 && bm / ln - lm / ln >= 25;
+                    if (barCols >= 3 && barCols <= 6 && topOk && botOk && contrast) score += 1;
+                    if (BrDbg) Console.WriteLine("  cand x=" + x + " y=" + y0 + "~" + y1 + " bar=" + barCols + (topOk ? "T" : "") + (botOk ? "B" : "") + " arm=" + armCov.ToString("0.00") + " in=" + inside.ToString("0.00") + " sc=" + score.ToString("0.000"));
+                    if (score <= best) continue;
+                    best = score; by0 = y0; by1 = y1;
+                }
+            if (best < 2.4) return false;   // 밝고 곧은 진짜 괄호 모양(점수 +1)을 못 찾으면 안 읽음 (틀린 값보다 안 읽는 게 나음)
+            y0o = by0; y1o = by1;
+            return true;
+        }
         // TWS 커서 "|  |": 같은 높이에 나란히 선 짧고 가는 흰 세로 막대 두 개. 찾으면 두 막대 가운데(영역 안 픽셀 좌표)
         public static bool FindCursor(int[,] l, out PointF c)
         {
@@ -1335,6 +1640,33 @@ namespace WtHud
             return double.Parse(txt, CultureInfo.InvariantCulture);
         }
 
+        // 레이더 화면 위 검은 숫자 읽기 (예: 왼쪽 위 "120°" = 좌우 범위 전체). 작은 글자(°)는 건너뜀. 못 읽으면 null
+        public static string ReadDigits(int[,] l, int x0, int y0, int w, int h)
+        {
+            List<int[]> gl = Glyphs(l, x0, y0, w, h);
+            StringBuilder sb = new StringBuilder();
+            int lastEnd = -1;
+            foreach (int[] g in gl)
+            {
+                int gw = g[1] - g[0] + 1, gh = g[3] - g[2] + 1;
+                if (gh <= 9 && gw <= 9) { if (sb.Length > 0) break; continue; }   // ° 표시 = 숫자 끝
+                if (gh < 14 || gh > 22 || gw < 3 || gw > 14) { sb.Length = 0; lastEnd = -1; continue; }   // 지형 얼룩 → 처음부터
+                if (lastEnd >= 0 && g[0] - lastEnd > 10) { sb.Length = 0; }
+                double[] v = Norm(l, x0, y0, g);
+                int best = -1; double bd = double.MaxValue, second = double.MaxValue;
+                for (int k = 0; k < Tpl.Length; k++)
+                {
+                    double d = 0; string t = Tpl[k];
+                    for (int i = 0; i < v.Length; i++) { double e = v[i] - (t[1 + i] - 'a') / 9.0; d += e * e; }
+                    if (d < bd) { second = bd; bd = d; best = k; } else if (d < second) second = d;
+                }
+                if (bd > 30 || second - bd < 2) return null;
+                sb.Append(Tpl[best][0]);
+                lastEnd = g[1];
+            }
+            return sb.Length > 0 ? sb.ToString() : null;
+        }
+
         // 화면(밝기 배열)에서 락온 거리 찾기. 상자 가운데 위치도 돌려줌
         public static double Find(int[,] l, int W, int H, out Point center)
         {
@@ -1434,6 +1766,8 @@ namespace WtHud
         static readonly Regex ObjRx = new Regex("\\{[^{}]*\\}", RegexOptions.Compiled);
         static readonly Regex ColRx = new Regex("\"color\\[\\]\"\\s*:\\s*\\[\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\]", RegexOptions.Compiled);
         static readonly Regex MinRx = new Regex("\"map_min\"\\s*:\\s*\\[\\s*(-?[\\d.]+)\\s*,\\s*(-?[\\d.]+)\\s*\\]", RegexOptions.Compiled);
+        static readonly Regex StepRx = new Regex("\"grid_steps\"\\s*:\\s*\\[\\s*(-?[\\d.]+)\\s*,\\s*(-?[\\d.]+)\\s*\\]", RegexOptions.Compiled);
+        static readonly Regex ZeroRx = new Regex("\"grid_zero\"\\s*:\\s*\\[\\s*(-?[\\d.]+)\\s*,\\s*(-?[\\d.]+)\\s*\\]", RegexOptions.Compiled);
         static readonly Regex MaxRx = new Regex("\"map_max\"\\s*:\\s*\\[\\s*(-?[\\d.]+)\\s*,\\s*(-?[\\d.]+)\\s*\\]", RegexOptions.Compiled);
         static readonly Regex TypeRx = new Regex("\"type\"\\s*:\\s*\"([^\"]+)\"", RegexOptions.Compiled);
         const string Base = "http://127.0.0.1:8111/";
@@ -1447,6 +1781,8 @@ namespace WtHud
 
         // 게임 창 제목에 " - 상태"가 붙어 있고 대기 중이 아니면 비행 중 (게임 창을 못 찾으면 막지 않음)
         public static string Army = "", EnemyDbg = "";
+        public static volatile bool InTank;   // 탱크를 타고 있음 (지상전)
+        static string tankNote = "";
         static readonly Regex IconRx = new Regex("\"icon\"\\s*:\\s*\"([^\"]*)\"", RegexOptions.Compiled);
         // WTRTI 비행 모델 목록(비행기·헬기만 들어 있음)에 있는 기체인지. army 값이 없을 때만 씀. 목록이 없으면 막지 않음
         static HashSet<string> aircraftIds;
@@ -1466,6 +1802,8 @@ namespace WtHud
             return aircraftIds.Count == 0 || aircraftIds.Contains(id);
         }
 
+        public static volatile string LastTitle = "";
+        public static volatile bool SkipAi = true;   // 지도에서 깜빡이는 적(AI)은 링·지도 칸에서 뺌
         static bool GameTitleFlying()
         {
             try
@@ -1474,6 +1812,7 @@ namespace WtHud
                 if (ps.Length == 0) return true;
                 string t = ps[0].MainWindowTitle;
                 foreach (Process p in ps) p.Dispose();
+                LastTitle = t ?? "";
                 if (string.IsNullOrEmpty(t)) return true;
                 return t.Contains(" - ") && !t.Contains("대기 중");
             }
@@ -1509,6 +1848,8 @@ namespace WtHud
             double hdg = double.NaN, mapW = double.NaN, mapH = double.NaN, posX = double.NaN, posY = double.NaN;
             long lastMapInfo = -100000;
             List<KeyValuePair<double, double>> enemies = new List<KeyValuePair<double, double>>();
+        List<KeyValuePair<double, double>> aiEnemies = new List<KeyValuePair<double, double>>();   // AI 적기 (링에 파랑으로 따로)
+            List<double[]> enemyXY = new List<double[]>(), mapObjXY = new List<double[]>(); double[] grid = null;
             double homeKm = double.NaN, homeBrg = double.NaN;
             List<double[]> homes = new List<double[]>(), foeBases = new List<double[]>();
             bool air = false;
@@ -1537,6 +1878,8 @@ namespace WtHud
                         // 비행기를 탈 때만 (지상전 탱크 = 숨김, 지상전에서 비행기로 나가면 = 보임)
                         Army = am.Success ? am.Groups[1].Value : "";
                         air = ValidRx.IsMatch(ind) && (Army == "air" || (Army.Length == 0 && IsAircraft(nt)));
+                        InTank = ValidRx.IsMatch(ind) && !air && ((Army.Length > 0 && Army != "air" && Army != "ship" && Army != "boat") || nt.StartsWith("tankModels", StringComparison.OrdinalIgnoreCase));
+                        if (InTank && tankNote != Army + nt) { tankNote = Army + nt; GroundMap.Note("탱크 탐: army=" + Army + " type=" + nt); }
                         if (nt != vtype) { vtype = nt; fuelHist.Clear(); abHist.Clear(); }
                     }
                     if (valid && air && now - lastMap > 60)
@@ -1556,12 +1899,30 @@ namespace WtHud
                                 {
                                     mapW = double.Parse(b.Groups[1].Value, CultureInfo.InvariantCulture) - double.Parse(a.Groups[1].Value, CultureInfo.InvariantCulture);
                                     mapH = double.Parse(b.Groups[2].Value, CultureInfo.InvariantCulture) - double.Parse(a.Groups[2].Value, CultureInfo.InvariantCulture);
+                                    Match gs = StepRx.Match(mi), gz = ZeroRx.Match(mi);
+                                    grid = null;
+                                    if (gs.Success && gz.Success && mapW > 0 && mapH > 0)
+                                    {
+                                        Func<Match, int, double> P = delegate (Match mm, int i) { return double.Parse(mm.Groups[i].Value, CultureInfo.InvariantCulture); };
+                                        // 지도 좌표: x 오른쪽 +, y 위쪽 + → 0~1 좌표(아래쪽 +)로
+                                        grid = new double[] { (P(gz, 1) - P(a, 1)) / mapW, (P(b, 2) - P(gz, 2)) / mapH, P(gs, 1) / mapW, P(gs, 2) / mapH };
+                                    }
                                 }
                             }
                             string mo = wc.DownloadString(Base + "map_obj.json");
                             Match pm = PlayerRx.Match(mo);
                             posX = double.NaN; posY = double.NaN;
                             enemies = new List<KeyValuePair<double, double>>();
+                            List<KeyValuePair<double, double>> aiNew = new List<KeyValuePair<double, double>>(); aiEnemies = aiNew;
+                            enemyXY = new List<double[]>();
+                            mapObjXY = new List<double[]>();
+                            foreach (Match om in ObjRx.Matches(mo))
+                            {
+                                Dictionary<string, double> od = Parse(om.Value);
+                                double ox = V(od, "x"), oy = V(od, "y");
+                                if (double.IsNaN(ox) || double.IsNaN(oy)) { double sx = V(od, "sx"), sy = V(od, "sy"), ex2 = V(od, "ex"), ey2 = V(od, "ey"); if (!double.IsNaN(sx) && !double.IsNaN(ex2)) { ox = (sx + ex2) / 2; oy = (sy + ey2) / 2; } }
+                                if (!double.IsNaN(ox) && !double.IsNaN(oy)) mapObjXY.Add(new double[] { ox, oy });
+                            }
                             List<double[]> allies = new List<double[]>();
                             StringBuilder edbg = new StringBuilder();
                             int oldOnly = 0;
@@ -1576,6 +1937,30 @@ namespace WtHud
                                     if (h < 0) h += 360;
                                     hdg = h;
                                 }
+                                // AI 공격기·폭격기 편대: 게임이 플레이어와 같은 빨강(#fa0C00)·깜빡임 없음으로 줌 (2026-12-17 공중전에서 확인: Assault 2~4대가 거의 같은 방향으로 붙어 다님).
+                                // 그래서 Assault/Bomber 가 3 km 안에서 15° 안쪽 같은 방향으로 나는 짝이 있으면 AI 로 봄 (혼자 나는 공격기는 플레이어로 봄)
+                                List<double[]> grp = new List<double[]>();
+                                foreach (Match gm in ObjRx.Matches(mo))
+                                {
+                                    string gv = gm.Value;
+                                    if (gv.IndexOf("\"aircraft\"") < 0 || (gv.IndexOf("\"Assault\"") < 0 && gv.IndexOf("\"Bomber\"") < 0)) continue;
+                                    Match gc = ColRx.Match(gv);
+                                    if (!gc.Success || int.Parse(gc.Groups[1].Value) < 180 || int.Parse(gc.Groups[3].Value) > 100) continue;
+                                    Dictionary<string, double> gd = Parse(gv);
+                                    double gx = V(gd, "x"), gy = V(gd, "y"), gdx = V(gd, "dx"), gdy = V(gd, "dy");
+                                    if (!double.IsNaN(gx) && !double.IsNaN(gy) && !double.IsNaN(gdx) && !double.IsNaN(gdy)) grp.Add(new double[] { gx, gy, gdx, gdy });
+                                }
+                                Func<double, double, double, double, bool> inFormation = delegate (double fx0, double fy0, double fdx, double fdy)
+                                {
+                                    if (double.IsNaN(mapW) || double.IsNaN(fdx) || double.IsNaN(fdy)) return false;
+                                    foreach (double[] o in grp)
+                                    {
+                                        double ddx = (o[0] - fx0) * mapW, ddy = (o[1] - fy0) * mapH, dm = Math.Sqrt(ddx * ddx + ddy * ddy);
+                                        if (dm < 1 || dm > 3000) continue;   // 자기 자신 / 너무 멂
+                                        if (o[2] * fdx + o[3] * fdy > 0.966) return true;   // cos 15°
+                                    }
+                                    return false;
+                                };
                                 // 적기 방향·거리 (지도 좌표는 0~1, 아래쪽이 +y)
                                 double px = V(pd, "x"), py = V(pd, "y");
                                 if (!double.IsNaN(px) && !double.IsNaN(py) && !double.IsNaN(mapW)) { posX = px * mapW; posY = py * mapH; }
@@ -1598,6 +1983,11 @@ namespace WtHud
                                         }
                                         if (!(cr >= 180 && cg <= 100 && cb <= 100)) { if (cr >= cb + 60) oldOnly++; continue; }
                                         Dictionary<string, double> od = Parse(ov);
+                                        double bl = V(od, "blink");
+                                        // AI 빼기: 깜빡이는 적, 또는 AI 빨강(#f00C00 = 240) — 실제 플레이어는 #fa0C00(250). 시험 비행 AI·지상 AI 모두 240으로 확인 (2026-12-14)
+                                        // 2026-12-17 사용자 요청: AI 는 빼지 않고 링에 파랑으로 따로 그림 (적 경고·가장 가까운 적·지도 칸에는 안 셈)
+                                        bool isAi = SkipAi && ((!double.IsNaN(bl) && bl > 0) || cr < 245
+                                            || ((ov.IndexOf("\"Assault\"") >= 0 || ov.IndexOf("\"Bomber\"") >= 0) && inFormation(V(od, "x"), V(od, "y"), V(od, "dx"), V(od, "dy"))));
                                         double ex = V(od, "x"), ey = V(od, "y");
                                         if (double.IsNaN(ex) || double.IsNaN(ey)) continue;
                                         double mx = (ex - px) * mapW, my = (ey - py) * mapH;
@@ -1605,7 +1995,9 @@ namespace WtHud
                                         double brg = Math.Atan2(mx, -my) * 180 / Math.PI - hdg;
                                         while (brg < 0) brg += 360;
                                         while (brg >= 360) brg -= 360;
+                                        if (isAi) { aiNew.Add(new KeyValuePair<double, double>(brg, dist)); continue; }
                                         enemies.Add(new KeyValuePair<double, double>(brg, dist));
+                                        enemyXY.Add(new double[] { ex, ey });
                                         if (edbg.Length < 160)
                                         {
                                             Match ic = IconRx.Match(ov);
@@ -1613,6 +2005,7 @@ namespace WtHud
                                         }
                                     }
                                 enemies.Sort(delegate (KeyValuePair<double, double> p1, KeyValuePair<double, double> p2) { return p1.Value.CompareTo(p2.Value); });
+                                aiNew.Sort(delegate (KeyValuePair<double, double> p1, KeyValuePair<double, double> p2) { return p1.Value.CompareTo(p2.Value); });
                                 // 가장 가까운 아군(파란) 비행장: 활주로 양 끝(sx,sy / ex,ey)의 가운데
                                 homeKm = double.NaN; homeBrg = double.NaN; homes.Clear(); foeBases.Clear();
                                 if (!double.IsNaN(hdg) && !double.IsNaN(px) && !double.IsNaN(mapW) && mapW > 0)
@@ -1660,7 +2053,7 @@ namespace WtHud
                                 EnemyDbg = "map=" + (double.IsNaN(mapW) ? "?" : (mapW / 1000).ToString("0", CultureInfo.InvariantCulture)) + "km E[" + edbg + "]" + (oldOnly > 0 ? " skipYellow=" + oldOnly : "");
                             }
                         }
-                        catch { hdg = double.NaN; posX = double.NaN; enemies = new List<KeyValuePair<double, double>>(); }
+                        catch { hdg = double.NaN; posX = double.NaN; enemies = new List<KeyValuePair<double, double>>(); aiEnemies = new List<KeyValuePair<double, double>>(); }
                     }
 
                     Dictionary<string, double> m = Parse(s);
@@ -1678,7 +2071,7 @@ namespace WtHud
                     d.Valid = valid && air && m.ContainsKey("IAS, km/h") && d.InMission && !d.Dead;
                     d.Ias = V(m, "IAS, km/h"); d.Tas = V(m, "TAS, km/h"); d.Alt = V(m, "H, m");
                     d.Mach = V(m, "M"); d.Aoa = V(m, "AoA, deg"); d.G = V(m, "Ny"); d.Vy = V(m, "Vy, m/s");
-                    d.Fuel = V(m, "Mfuel, kg"); d.Thr = V(m, "throttle 1, %"); d.Hdg = hdg; d.Enemies = enemies; d.HomeKm = homeKm; d.HomeBrg = homeBrg; d.Homes = new List<double[]>(homes); d.FoeBases = new List<double[]>(foeBases); d.PosX = posX; d.PosY = posY; d.VType = vtype;
+                    d.Fuel = V(m, "Mfuel, kg"); d.Thr = V(m, "throttle 1, %"); d.Hdg = hdg; d.Enemies = enemies; d.EnemyAi = aiEnemies; d.EnemyXY = enemyXY; d.MapObjXY = mapObjXY; d.Grid = grid; d.HomeKm = homeKm; d.HomeBrg = homeBrg; d.Homes = new List<double[]>(homes); d.FoeBases = new List<double[]>(foeBases); d.PosX = posX; d.PosY = posY; d.VType = vtype;
                     d.Raw = m; d.RawInd = indRaw;
                     // 가속도(진대기속도 변화)와 비잉여 출력(SEP = 에너지 높이 변화)을 0.5초마다 계산, 부드럽게
                     {
@@ -1770,6 +2163,7 @@ namespace WtHud
         public static FontFamily Fam = MakeFam("Malgun Gothic");
         public static float TextMul = 1f; // 글자 크기 배율
         static int fontStyle = (int)FontStyle.Bold;
+        public static int Style { get { return fontStyle; } }
         static FontFamily MakeFam(string name)
         {
             try { return new FontFamily(name); }
@@ -2138,7 +2532,7 @@ namespace WtHud
             }
         }
         // HUD 전체 투명도 (설정 > 모양 > 투명도). 편집 모드에서는 100%
-        byte WinAlpha { get { return editing ? (byte)255 : (byte)Math.Round(Math.Max(20, Math.Min(100, app.Cfg.Opacity)) * 2.55); } }
+        protected virtual byte WinAlpha { get { return editing ? (byte)255 : (byte)Math.Round(Math.Max(20, Math.Min(100, app.Cfg.Opacity)) * 2.55); } }
 
         // 편집 모드에서 끌 때 격자에 붙이기 (Shift 누르면 자유롭게). 왼쪽·위 또는 오른쪽·아래 중 가까운 쪽 변을 붙임, 링은 가운데를 붙임
         protected override void WndProc(ref Message m)
@@ -2270,7 +2664,7 @@ namespace WtHud
     // 게임 RWR 화면을 그대로 복사해서 원하는 자리에 띄움 (편집 모드에서 끌어서 옮기기, 오른쪽 클릭으로 크기)
     class RwrCopyItem : HudItem
     {
-        public RwrCopyItem(App a) : base(a, "rwrcopy", "RWR 화면 (게임 RWR 복사)") { }
+        public RwrCopyItem(App a) : base(a, "rwrcopy", Lang.T("RWR 화면 (게임 RWR 복사)")) { }
         protected override SizeF BaseSize { get { return new SizeF(400, 400); } }
         public override bool UseBackdrop { get { return false; } }
         public override bool HasContent { get { return Editing || app.Previewing || app.Rwr.MirrorFresh; } }
@@ -2284,7 +2678,7 @@ namespace WtHud
             using (Painter q = new Painter(g, Color.White))
             {
                 q.Text("RWR", 30, 200, 185, StringAlignment.Center);
-                q.Text("게임 RWR이 여기에 그대로 나옴", 15, 200, 225, StringAlignment.Center);
+                q.Text(Lang.T("게임 RWR이 여기에 그대로 나옴"), 15, 200, 225, StringAlignment.Center);
             }
         }
     }
@@ -2292,7 +2686,7 @@ namespace WtHud
     // 블랙아웃 게이지: 조준점 아래 가로 막대 (초록 → 노랑 40% → 빨강 깜빡 75%)
     class GBarItem : HudItem
     {
-        public GBarItem(App a) : base(a, "gbar", "블랙아웃 게이지 (조준점 아래)") { }
+        public GBarItem(App a) : base(a, "gbar", Lang.T("블랙아웃 게이지 (조준점 아래)")) { }
         protected override SizeF BaseSize { get { return Cfg.Vertical ? new SizeF(90, 300 * SY) : new SizeF(300 * SX, 50); } }
         // 막대 방향으로 늘리면 길이만 늘어남 (다른 변·모서리 = 전체 크기)
         public override bool StretchX { get { return !Cfg.Vertical; } }
@@ -2347,7 +2741,7 @@ namespace WtHud
 
     class OverspeedItem : HudItem
     {
-        public OverspeedItem(App a) : base(a, "ovs", "과속 속도 (조준점 아래)") { }
+        public OverspeedItem(App a) : base(a, "ovs", Lang.T("과속 속도 (조준점 아래)")) { }
         protected override SizeF BaseSize { get { return new SizeF(440, 132); } }
         public override bool UseBackdrop { get { return false; } }
         public override bool HasContent { get { return app.OverspeedShow; } }
@@ -2371,9 +2765,9 @@ namespace WtHud
                 // 그 밑에 이 기체의 한계 (넘으면 날개가 부러짐)
                 string lim = "";
                 if (app.CurVneKmh > 0)
-                    lim = !double.IsNaN(v) && v >= app.CurVneKmh - app.Cfg.OvsWarnKmh ? "부서짐까지 " + Math.Max(0, (int)Math.Round(app.CurVneKmh - v)) + " km/h" + (crit ? " !" : "")
-                                                   : "부서짐 ≈" + (int)Math.Round(app.CurVneKmh) + " km/h";
-                if (lim.Length == 0) lim = "기체 파괴 속도 미입력 (설정 > 기체별 표)";
+                    lim = !double.IsNaN(v) && v >= app.CurWarnKmh ? Lang.T("부서짐까지 ") + Math.Max(0, (int)Math.Round(app.CurVneKmh - v)) + " km/h" + (crit ? " !" : "")
+                                                   : Lang.T("부서짐 ≈") + (int)Math.Round(app.CurVneKmh) + " km/h";
+                if (lim.Length == 0) lim = Lang.T("기체 파괴 속도 미입력 (설정 > 기체별 표)");
                 q.Text(lim, 24, 220, 106, StringAlignment.Center);
             }
         }
@@ -2383,7 +2777,7 @@ namespace WtHud
     // 창을 키우면 같은 배율로 더 넓은 곳이 보임 (확대율은 설정 창에서)
     class TwsZoomItem : HudItem
     {
-        public TwsZoomItem(App a) : base(a, "twszoom", "TWS 확대 (락온 표적 중심)") { }
+        public TwsZoomItem(App a) : base(a, "twszoom", Lang.T("TWS 확대 (락온 표적 중심)")) { }
         public override bool StretchX { get { return true; } }
         public override bool StretchY { get { return true; } }
         protected override SizeF BaseSize { get { return new SizeF(300 * SX, 200 * SY); } }
@@ -2483,14 +2877,14 @@ namespace WtHud
                 }
                 // 보이는 범위(가로 몇 °, 세로 몇 km)
                 double spanKm = sh / (double)rr.RH * rr.RangeKm;
-                p.Text("세로 ±" + (spanKm / 2).ToString(spanKm < 20 ? "0.0" : "0", CultureInfo.InvariantCulture) + " km", 12, W - 6, H - 11, StringAlignment.Far);
+                p.Text(Lang.T("세로 ±") + (spanKm / 2).ToString(spanKm < 20 ? "0.0" : "0", CultureInfo.InvariantCulture) + " km", 12, W - 6, H - 11, StringAlignment.Far);
                 double ckm = cursor ? rr.RangeKm * (1 - (ty - rr.RY) / rr.RH) : d.LockScopeKm;
                 if (!double.IsNaN(ckm)) p.Text(ckm.ToString("0.0", CultureInfo.InvariantCulture) + " km", 15, W - 6, 13, StringAlignment.Far);
             }
             else
             {
                 vx = double.NaN;
-                p.Text("락온하면 표적 둘레를 확대", 15, W / 2, H / 2, StringAlignment.Center);
+                p.Text(Lang.T("락온하면 표적 둘레를 확대"), 15, W / 2, H / 2, StringAlignment.Center);
             }
             p.Text("TWS ×" + z.ToString("0.#", CultureInfo.InvariantCulture), 13, 6, 13, StringAlignment.Near);
             using (Pen fr = new Pen(Color.FromArgb(170, app.ColorOf(this)), 1.5f)) g.DrawRectangle(fr, 0.75f, 0.75f, W - 1.5f, H - 1.5f);
@@ -2498,20 +2892,20 @@ namespace WtHud
     }
 
     class HeadingItem : HudItem    {
-        public HeadingItem(App a) : base(a, "hdg", "방위 눈금") { }
+        public HeadingItem(App a) : base(a, "hdg", Lang.T("방위 눈금")) { }
         public override bool StretchX { get { return true; } }
         protected override SizeF BaseSize { get { return new SizeF(360 * SX, 74); } }
 
         static string Lab(int a)
         {
-            switch (a) { case 0: return "북"; case 90: return "동"; case 180: return "남"; case 270: return "서"; }
+            switch (a) { case 0: return Lang.T("북"); case 90: return Lang.T("동"); case 180: return Lang.T("남"); case 270: return Lang.T("서"); }
             return a.ToString();
         }
 
         protected override void Draw(Painter p, Graphics g, HudData d)
         {
             float W = 360 * SX, cx = W / 2, k = 4f, by = 34, half = 44 + (W - 360) / 2 / k;
-            if (double.IsNaN(d.Hdg)) { p.Text("방위 ---", 18, cx, 36, StringAlignment.Center); return; }
+            if (double.IsNaN(d.Hdg)) { p.Text(Lang.T("방위 ---"), 18, cx, 36, StringAlignment.Center); return; }
             double h = d.Hdg;
             p.Line(8, by, W - 8, by);
             int st = (int)Math.Floor((h - half) / 5) * 5;
@@ -2530,7 +2924,7 @@ namespace WtHud
 
     class SpeedItem : HudItem
     {
-        public SpeedItem(App a) : base(a, "spd", "속도 눈금") { }
+        public SpeedItem(App a) : base(a, "spd", Lang.T("속도 눈금")) { }
         public override bool StretchY { get { return true; } }
         protected override SizeF BaseSize { get { return new SizeF(132, 304 * SY); } }
 
@@ -2538,7 +2932,7 @@ namespace WtHud
         {
             float E = 304 * (SY - 1), cy = 140 + E / 2, k = 1.2f, tx = 112, half = 120 + E / 2 / k;
             double v = d.Ias;
-            p.Text("속도 km/h", 13, 62, 292 + E, StringAlignment.Center);
+            p.Text(Lang.T("속도 km/h"), 13, 62, 292 + E, StringAlignment.Center);
             if (double.IsNaN(v)) { p.Text("---", 19, 62, cy, StringAlignment.Center); return; }
             g.SetClip(new RectangleF(0, 0, 132, 278 + E));
             p.Line(tx, 8, tx, 272 + E);
@@ -2565,7 +2959,7 @@ namespace WtHud
 
     class AltItem : HudItem
     {
-        public AltItem(App a) : base(a, "alt", "고도 눈금") { }
+        public AltItem(App a) : base(a, "alt", Lang.T("고도 눈금")) { }
         public override bool StretchY { get { return true; } }
         protected override SizeF BaseSize { get { return new SizeF(150, 304 * SY); } }
 
@@ -2573,7 +2967,7 @@ namespace WtHud
         {
             float E = 304 * (SY - 1), cy = 140 + E / 2, k = 0.12f, tx = 20, half = 1150 + E / 2 / k;
             double v = d.Alt;
-            p.Text("고도 m", 13, 75, 292 + E, StringAlignment.Center);
+            p.Text(Lang.T("고도 m"), 13, 75, 292 + E, StringAlignment.Center);
             if (double.IsNaN(v)) { p.Text("---", 19, 75, cy, StringAlignment.Center); return; }
             g.SetClip(new RectangleF(0, 0, 150, 278 + E));
             p.Line(tx, 8, tx, 272 + E);
@@ -2597,7 +2991,7 @@ namespace WtHud
 
     class ClimbItem : HudItem
     {
-        public ClimbItem(App a) : base(a, "fpm", "상승각") { }
+        public ClimbItem(App a) : base(a, "fpm", Lang.T("상승각")) { }
         public override bool StretchY { get { return true; } }
         public override bool StretchX { get { return true; } }   // 좌우 변 = 폭만
         protected override SizeF BaseSize { get { return new SizeF(140 * SX, 264 * SY + 26); } }
@@ -2615,18 +3009,33 @@ namespace WtHud
                 // 계기 값(aviahorizon_pitch)은 0.2초에 한 번만 새로 와서 그대로 쓰면 뚝뚝 끊김.
                 // 움직임은 자주 오는 추정값(경로각 + 받음각)으로 그리고, 계기 값과의 차이만 새 값이 올 때 천천히 맞춤
                 double sp = Math.Abs(pv - est) <= Math.Abs(-pv - est) ? pv : -pv;
-                if (pv != lastPv || double.IsNaN(noseBias))
-                {
-                    lastPv = pv;
-                    double want = Math.Max(-15, Math.Min(15, sp - est));
-                    noseBias = double.IsNaN(noseBias) ? want : noseBias + (want - noseBias) * 0.5;
-                }
+                int now = Environment.TickCount;
+                if (pv != lastPv || double.IsNaN(biasWant)) { lastPv = pv; biasWant = Math.Max(-15, Math.Min(15, sp - est)); }
+                // 차이는 새 값이 올 때 한 번에 옮기지 않고 시간에 따라 조금씩 (0.2초마다 뚝 움직이던 것)
+                if (double.IsNaN(noseBias)) noseBias = biasWant;
+                else noseBias += (biasWant - noseBias) * (1 - Math.Exp(-Math.Max(0, Math.Min(200, now - biasAt)) / 400.0));
+                biasAt = now;
                 return est + noseBias;
             }
-            noseBias = double.NaN;
+            noseBias = biasWant = double.NaN;
             return est;
         }
-        static double noseBias = double.NaN, lastPv = double.NaN;
+        static double noseBias = double.NaN, biasWant = double.NaN, lastPv = double.NaN; static int biasAt;
+
+        // 화면에 그리는 값: 게임 값이 띄엄띄엄 와도 매 틱(30번/초) 조금씩 따라가게 → 부드럽게 움직임
+        static double dispNose = double.NaN, dispGam = double.NaN; static int dispAt;
+        public static void Tick(HudData d)
+        {
+            int now = Environment.TickCount; double dt = Math.Max(0, Math.Min(0.3, (now - dispAt) / 1000.0)); dispAt = now;
+            double tas = d.Tas / 3.6;
+            bool ok = d.Valid && !double.IsNaN(d.Vy) && !double.IsNaN(tas) && tas > 1;
+            double gam = ok ? Math.Asin(Math.Max(-1, Math.Min(1, d.Vy / tas))) * 180 / Math.PI : double.NaN;
+            double nose = d.Valid ? NosePitch(d, gam) : double.NaN;
+            double k = 1 - Math.Exp(-dt / 0.12);
+            dispGam = double.IsNaN(gam) ? double.NaN : (double.IsNaN(dispGam) || Math.Abs(gam - dispGam) > 20 ? gam : dispGam + (gam - dispGam) * k);
+            dispNose = double.IsNaN(nose) ? double.NaN : (double.IsNaN(dispNose) || Math.Abs(nose - dispNose) > 20 ? nose : dispNose + (nose - dispNose) * k);
+        }
+        public static string Key { get { return (double.IsNaN(dispNose) ? "-" : Math.Round(dispNose * 20).ToString()) + "," + (double.IsNaN(dispGam) ? "-" : Math.Round(dispGam * 20).ToString()); } }
 
         protected override void Draw(Painter p, Graphics g, HudData d)
         {
@@ -2636,7 +3045,9 @@ namespace WtHud
             double tas = d.Tas / 3.6;
             bool ok = !double.IsNaN(d.Vy) && !double.IsNaN(tas) && tas > 1;
             double gam = ok ? Math.Asin(Math.Max(-1, Math.Min(1, d.Vy / tas))) * 180 / Math.PI : double.NaN;
-            double nose = NosePitch(d, gam);
+            double nose;
+            if (d.Valid && !double.IsNaN(dispNose)) nose = dispNose; else nose = NosePitch(d, gam);   // 게임 중 = 부드럽게 한 값
+            if (d.Valid && ok && !double.IsNaN(dispGam)) gam = dispGam;
             const float TW = 3.4f;   // 상승각은 선을 조금 더 굵게 (사용자 요청, 기본 2.4)
             float oldW = p.Thick(TW);
             for (int a = -30; a <= 30; a += 10)
@@ -2679,8 +3090,8 @@ namespace WtHud
             bool wide = W >= 125;
             string ns = double.IsNaN(nose) ? "---" : nose.ToString("+0.0;-0.0;0.0", CultureInfo.InvariantCulture);
             string gs = ok ? gam.ToString("+0.0;-0.0;0.0", CultureInfo.InvariantCulture) : "---";
-            using (Painter q = new Painter(g, nc)) q.Text((wide ? "기수 " : "") + ns + "°", 15, cx, 222 + E, StringAlignment.Center);
-            using (Painter q = new Painter(g, pc)) q.Text((wide ? "경로 " : "") + gs + "°", 15, cx, 246 + E, StringAlignment.Center);
+            using (Painter q = new Painter(g, nc)) q.Text((wide ? Lang.T("기수 ") : "") + ns + "°", 15, cx, 222 + E, StringAlignment.Center);
+            using (Painter q = new Painter(g, pc)) q.Text((wide ? Lang.T("경로 ") : "") + gs + "°", 15, cx, 246 + E, StringAlignment.Center);
             p.Text(Painter.F(d.Vy, "0.0") + " m/s", 14, cx, 270 + E, StringAlignment.Center);
             p.Thick(oldW);
         }
@@ -2692,7 +3103,7 @@ namespace WtHud
     class AirMarkItem : HudItem
     {
         readonly int idx;
-        public AirMarkItem(App a, int i) : base(a, new string[] { "arF0", "arF1", "arE0", "arE1" }[i], i == 0 ? "비행장 하늘 표시 (AR)" : "비행장 하늘 표시 " + (i + 1)) { idx = i; }
+        public AirMarkItem(App a, int i) : base(a, new string[] { "arF0", "arF1", "arE0", "arE1" }[i], i == 0 ? Lang.T("비행장 하늘 표시 (AR)") : Lang.T("비행장 하늘 표시 ") + (i + 1)) { idx = i; }
         protected override SizeF BaseSize { get { return new SizeF(170, 76); } }
         public override bool UseBackdrop { get { return false; } }
         protected override bool FreeResize { get { return false; } }
@@ -2737,7 +3148,7 @@ namespace WtHud
     class NotchItem : HudItem
     {
         readonly int idx;   // 0 = 왼쪽, 1 = 오른쪽
-        public NotchItem(App a, int i) : base(a, i == 0 ? "notchL" : "notchR", i == 0 ? "노치 (왼쪽)" : "노치 (오른쪽)") { idx = i; }
+        public NotchItem(App a, int i) : base(a, i == 0 ? "notchL" : "notchR", i == 0 ? Lang.T("노치 (왼쪽)") : Lang.T("노치 (오른쪽)")) { idx = i; }
         protected override SizeF BaseSize { get { return new SizeF(150, 96); } }
         public override bool UseBackdrop { get { return false; } }
         protected override bool FreeResize { get { return false; } }
@@ -2774,16 +3185,67 @@ namespace WtHud
                     float ux = (float)Math.Cos(a), uy = (float)Math.Sin(a), px = -uy, py = ux;
                     q.Poly(true, new PointF(cx + ux * 22, cy + uy * 22), new PointF(cx - ux * 10 + px * 13, cy - uy * 10 + py * 13), new PointF(cx - ux * 10 - px * 13, cy - uy * 10 - py * 13));
                 }
-                q.Text("노치", 15, cx, cy + 34, StringAlignment.Center);
+                q.Text(Lang.T("노치"), 15, cx, cy + 34, StringAlignment.Center);
             }
         }
     }
 
-    // 귀환 게이지: 막대 = 연료로 갈 수 있는 거리, 흰 눈금 = 가장 가까운 아군 비행장.
-    // 막대가 눈금을 넘어 있으면 돌아갈 수 있음. 여유 많음 = 기본색, 적음 = 노랑, 모자람 = 빨강 깜빡
+    // TWS 레이더가 훑는 범위를 게임 화면 위에 네모로. 레이더 화면에서 읽은 범위를 하늘 표시와 같은 방법으로 화면에 옮김
+    class ScanBoxItem : HudItem
+    {
+        public ScanBoxItem(App a) : base(a, "twsbox", Lang.T("TWS 레이더 범위 (BETA)")) { }
+        float S { get { return app.Cfg.Scale * Cfg.Scale * App.ResK; } }
+        protected override SizeF BaseSize
+        {
+            get
+            {
+                if (app.ScanMode == 1) return new SizeF(Math.Max(10, app.ScanBox.Width) / S, Math.Max(10, app.ScanBox.Height) / S);
+                return new SizeF(80, 64);
+            }
+        }
+        public override bool UseBackdrop { get { return false; } }
+        protected override bool FreeResize { get { return false; } }
+        public override bool HasContent { get { return app.ScanMode != 0 && Cfg.Visible; } }
+
+        PointF drawnAt;   // 그릴 때의 네모 왼쪽 위 (화면 좌표)
+        public void MoveToTarget()
+        {
+            int x, y;
+            if (app.ScanMode == 1) { x = (int)Math.Round(app.ScanBox.X - 8); y = (int)Math.Round(app.ScanBox.Y - 8); }
+            else { x = (int)Math.Round(app.ScanPt.X - Width / 2f); y = (int)Math.Round(app.ScanPt.Y - Height / 2f); }
+            if (Left != x || Top != y) Location = new Point(x, y);
+        }
+
+        protected override void Draw(Painter p, Graphics g, HudData d)
+        {
+            float s = S;
+            if (app.ScanMode == 1)
+            {
+                drawnAt = app.ScanBox.Location;
+                PointF[] src = app.ScanPts;
+                PointF[] q = new PointF[src.Length];
+                for (int i = 0; i < src.Length; i++) q[i] = new PointF((src[i].X - drawnAt.X) / s, (src[i].Y - drawnAt.Y) / s);
+                // 레이더 화면(+ 왼쪽 괄호 자리) 위에는 안 그림: HUD 선을 레이더 격자로 잘못 읽어 네모가 왔다갔다하던 문제
+                Rectangle rr = App.MapRef(app.Cfg.RadarX - 60, app.Cfg.RadarY - 12, app.Cfg.RadarW + 72, app.Cfg.RadarH + 24);
+                g.SetClip(new RectangleF((rr.X - drawnAt.X) / s, (rr.Y - drawnAt.Y) / s, rr.Width / s, rr.Height / s), CombineMode.Exclude);
+                if (q.Length >= 2) p.Poly(true, q);   // "TWS" 글자는 뺌 (2026-12-15 사용자 요청)
+            }
+            else
+            {
+                const float cx = 40, cy = 28;
+                double a = app.ScanArrow;
+                float ux = (float)Math.Cos(a), uy = (float)Math.Sin(a), px = -uy, py = ux;
+                p.Poly(true, new PointF(cx + ux * 16, cy + uy * 16), new PointF(cx - ux * 8 + px * 10, cy - uy * 8 + py * 10), new PointF(cx - ux * 8 - px * 10, cy - uy * 8 - py * 10));
+                
+            }
+        }
+    }
+
+    // 귀환 게이지 (2026-12-22 사용자 요청): 흰 눈금 = 가장 가까운 아군 비행장까지 실제 거리, 왼쪽 끝 0 km ~ 오른쪽 끝 100 km 고정
+    // (애프터버너를 켜고 꺼도 안 움직임). 채워진 부분 = 지금 속도·연료 소모로 갈 수 있는 거리, 같은 0~100 km 눈금 (2026-12-22 사용자 요청) → 흰 눈금을 넘으면 돌아갈 수 있음. 돌아갈 수 있는지는 "여유" 글자와 색으로. 여유 많음 = 기본색, 적음 = 노랑, 모자람 = 빨강 깜빡
     class HomeBarItem : HudItem
     {
-        public HomeBarItem(App a) : base(a, "homebar", "귀환 게이지") { }
+        public HomeBarItem(App a) : base(a, "homebar", Lang.T("귀환 게이지")) { }
         protected override SizeF BaseSize { get { return Cfg.Vertical ? new SizeF(130, 330 * SY) : new SizeF(320 * SX, 72); } }
         public override bool StretchX { get { return !Cfg.Vertical; } }
         public override bool StretchY { get { return Cfg.Vertical; } }
@@ -2791,6 +3253,7 @@ namespace WtHud
         public override bool IsGauge { get { return true; } }
         public override bool HasContent { get { return app.HomeKnown; } }
 
+        const double BarKm = 100;   // 흰 눈금: 막대 오른쪽 끝 = 100 km (더 멀면 오른쪽 끝에 붙음)
         public static double EtaSec(HudData d)
         {
             return !double.IsNaN(d.HomeKm) && !double.IsNaN(d.Tas) && d.Tas > 50 ? d.HomeKm / d.Tas * 3600 : double.NaN;
@@ -2812,13 +3275,9 @@ namespace WtHud
             Color c = double.IsNaN(m) ? baseC
                     : m < 0 ? (App.BlinkOn ? Color.FromArgb(255, 50, 50) : Color.FromArgb(255, 160, 160))
                     : m < Math.Max(15, home * 0.25) ? Color.FromArgb(255, 214, 50) : baseC;
-            string mt = double.IsNaN(m) ? "여유 ---" : m >= 0 ? "여유 +" + (int)Math.Round(m) + " km" : "부족 −" + (int)Math.Round(-m) + " km";
-            string eta = "도착 " + EtaText(d);
-            // 막대 끝 = 출격할 때 실은 연료로 (지금 속도에서) 갈 수 있던 거리 → 연료를 쓴 만큼 막대가 줄어듦
-            double ff = App.FuelStart > 0 && !double.IsNaN(d.Fuel) && d.Fuel > 0 ? d.Fuel / App.FuelStart : double.NaN;
-            double full = hasR && !double.IsNaN(ff) && ff > 0.01 ? rng / Math.Min(1, ff) : Math.Max(hasR ? rng : 0, hasH ? home : 0) * 1.15;
-            full = Math.Max(1, Math.Max(full, hasH ? home * 1.05 : 0));
-            double fr = hasR ? Math.Max(0, Math.Min(1, rng / full)) : 0, hr = hasH ? Math.Min(1, home / full) : -1;
+            string mt = double.IsNaN(m) ? Lang.T("여유 ---") : m >= 0 ? Lang.T("여유 +") + (int)Math.Round(m) + " km" : Lang.T("부족 −") + (int)Math.Round(-m) + " km";
+            string eta = Lang.T("도착 ") + EtaText(d);
+            double fr = hasR ? Math.Max(0, Math.Min(1, rng / BarKm)) : 0, hr = hasH ? Math.Max(0, Math.Min(1, home / BarKm)) : -1;
             Color white = Color.White;
             if (Cfg.Vertical)
             {
@@ -2834,10 +3293,10 @@ namespace WtHud
                     hy = vb.Bottom - (float)(vb.Height * hr);
                     using (Pen hp = new Pen(Painter.Halo(white, 160), 5f)) g.DrawLine(hp, vb.X - 6, hy, vb.Right + 4, hy);
                     using (Pen wp = new Pen(white, 2.4f)) g.DrawLine(wp, vb.X - 6, hy, vb.Right + 4, hy);
-                    using (Painter q = new Painter(g, white)) q.Text("기지 " + (int)Math.Round(home), 13, vb.Right + 8, hy, StringAlignment.Near);
+                    using (Painter q = new Painter(g, white)) q.Text(Lang.T("기지 ") + (int)Math.Round(home), 13, vb.Right + 8, hy, StringAlignment.Near);
                 }
                 if (hasR && (hy < 0 || Math.Abs(fy - hy) > 22))
-                    using (Painter q = new Painter(g, c)) q.Text("연료 " + (int)Math.Round(rng), 13, vb.Right + 8, fy, StringAlignment.Near);
+                    using (Painter q = new Painter(g, c)) q.Text(Lang.T("가능 ") + (int)Math.Min(9999, Math.Round(rng)), 13, vb.Right + 8, fy, StringAlignment.Near);
                 using (Painter q = new Painter(g, c))
                 {
                     q.Text(mt, 15, 65, H - 44, StringAlignment.Center);
@@ -2848,7 +3307,7 @@ namespace WtHud
             float W = 320 * SX;
             using (Painter q = new Painter(g, c))
             {
-                q.Text("귀환  " + mt, 15, 8, 11, StringAlignment.Near);
+                q.Text(Lang.T("귀환  ") + mt, 15, 8, 11, StringAlignment.Near);
                 q.Text(eta, 15, W - 8, 11, StringAlignment.Far);
             }
             RectangleF box = new RectangleF(8, 26, W - 16, 16);
@@ -2862,17 +3321,18 @@ namespace WtHud
                 hx = box.X + (float)(box.Width * hr);
                 using (Pen hp = new Pen(Painter.Halo(white, 160), 5f)) g.DrawLine(hp, hx, box.Y - 4, hx, box.Bottom + 2);
                 using (Pen wp = new Pen(white, 2.4f)) g.DrawLine(wp, hx, box.Y - 4, hx, box.Bottom + 2);
-                using (Painter q = new Painter(g, white)) q.Text("기지 " + (int)Math.Round(home) + " km", 12, Math.Max(40, Math.Min(W - 40, hx)), 58, StringAlignment.Center);
+                using (Painter q = new Painter(g, white)) q.Text(Lang.T("기지 ") + (int)Math.Round(home) + " km", 12, Math.Max(40, Math.Min(W - 40, hx)), 58, StringAlignment.Center);
             }
-            if (hasR && (hx < 0 || Math.Abs(fx - hx) > 80))
-                using (Painter q = new Painter(g, c)) q.Text("연료 " + (int)Math.Round(rng) + " km", 12, Math.Max(40, Math.Min(W - 40, fx)), 58, StringAlignment.Center);
+            float lx = Math.Max(46, Math.Min(W - 46, fx));   // 글자 자리끼리 비교 (끝에 붙으면 눈금보다 안쪽에 씀)
+            if (hasR && (hx < 0 || Math.Abs(lx - Math.Max(40, Math.Min(W - 40, hx))) > 84))
+                using (Painter q = new Painter(g, c)) q.Text(Lang.T("가능 ") + (int)Math.Min(9999, Math.Round(rng)) + " km", 12, lx, 58, StringAlignment.Center);
         }
     }
 
     // 내 기체 둘레 링 위에 미니맵 적기의 방향·거리 표시
     class RingItem : HudItem
     {
-        public RingItem(App a) : base(a, "ring", "적기 방향 링") { }
+        public RingItem(App a) : base(a, "ring", Lang.T("적기 방향 링")) { }
         public override bool UseBackdrop { get { return false; } }
         public override bool KeepCenter { get { return true; } }
         protected override bool FreeResize { get { return false; } }
@@ -2963,7 +3423,7 @@ namespace WtHud
                     g.DrawEllipse(gp, c - r, c - r, 2 * r, 2 * r);
                 }
                 using (Painter q = new Painter(g, Color.White))
-                    q.Text("원 테두리를 끌면 크기 · 빈 곳을 끌면 이동  (" + (int)D + " px)", 13, c, c, StringAlignment.Center);
+                    q.Text(Lang.T("원 테두리를 끌면 크기 · 빈 곳을 끌면 이동  (") + (int)D + " px)", 13, c, c, StringAlignment.Center);
             }
             // 게임 RWR 그림을 먼저 깔고, 좌우 눈금은 그 바깥에
             bool mirrored = app.Cfg.RwrMirror && !app.Previewing && app.Rwr.DrawMirror(g, c, c, r);
@@ -2979,26 +3439,35 @@ namespace WtHud
                 if (mirrored) { a0 = app.Rwr.MirrorRadius + 10; a1 = a0 + 26; }
                 // 좌우 눈금도 사용자 요청으로 삭제 (그리지 않음)
             }
-            int n = 0;
-            foreach (KeyValuePair<double, double> e in d.Enemies)
+            // 적기 화살표: AI = 파랑 (먼저 그려 밑에), 플레이어 적 = 거리 색. 가까운 적이 맨 위에 오게 먼 것부터 그림
+            // 10 km 안 = 깜빡임 (2026-12-16), 5 km 안 = 크게·굵은 글자·빨강↔흰색 깜빡임으로 더 잘 보이게 (2026-12-17 사용자 요청)
+            Action<KeyValuePair<double, double>, bool> drawEn = delegate (KeyValuePair<double, double> e, bool ai)
             {
-                if (e.Value > app.Cfg.RingMaxKm) continue;
-                if (++n > 10) break;
+                bool close = !ai && e.Value <= 5;
+                float k = close ? 1.6f : 1f;
                 double a = (e.Key + App.RingRot) * Math.PI / 180;
                 float sx = (float)Math.Sin(a), sy = (float)-Math.Cos(a);
                 float px = -sy, py = sx; // 수직 방향
-                PointF tip = new PointF(c + sx * (r + 16), c + sy * (r + 16));
-                PointF b1 = new PointF(c + sx * (r - 2) + px * 8, c + sy * (r - 2) + py * 8);
-                PointF b2 = new PointF(c + sx * (r - 2) - px * 8, c + sy * (r - 2) - py * 8);
-                using (Painter q = new Painter(g, DistColor(e.Value, app.Cfg)))
+                PointF tip = new PointF(c + sx * (r + 16 * k), c + sy * (r + 16 * k));
+                PointF b1 = new PointF(c + sx * (r - 2 * k) + px * 8 * k, c + sy * (r - 2 * k) + py * 8 * k);
+                PointF b2 = new PointF(c + sx * (r - 2 * k) - px * 8 * k, c + sy * (r - 2 * k) - py * 8 * k);
+                Color ec = ai ? Color.FromArgb(90, 160, 255) : DistColor(e.Value, app.Cfg);
+                if (close) ec = App.BlinkOn ? Color.FromArgb(255, 40, 40) : Color.FromArgb(255, 255, 255);
+                else if (!ai && e.Value < App.EnemyBlinkKm && !App.BlinkOn) ec = Color.FromArgb(45, ec);
+                using (Painter q = new Painter(g, ec))
                 {
                     q.Poly(true, tip, b1, b2);
                     StringAlignment al = sx > 0.35f ? StringAlignment.Near : sx < -0.35f ? StringAlignment.Far : StringAlignment.Center;
-                    float lr = FitR(r + 34, r, c, sy);
-                    string t = e.Value < 10 ? e.Value.ToString("0.0", CultureInfo.InvariantCulture) + " km" : ((int)Math.Round(e.Value)) + " km";
-                    q.Text(t, 15, c + sx * lr, c + sy * lr, al);
+                    float lr = FitR(r + 34 + (close ? 12 : 0), r, c, sy);
+                    string t = (ai ? "AI " : "") + (e.Value < 10 ? e.Value.ToString("0.0", CultureInfo.InvariantCulture) + " km" : ((int)Math.Round(e.Value)) + " km");
+                    q.Text(t, close ? 21 : 15, c + sx * lr, c + sy * lr, al);
                 }
-            }
+            };
+            List<KeyValuePair<double, double>> aiShow = new List<KeyValuePair<double, double>>(), enShow = new List<KeyValuePair<double, double>>();
+            foreach (KeyValuePair<double, double> e in d.EnemyAi) { if (e.Value <= app.Cfg.RingMaxKm && aiShow.Count < 10) aiShow.Add(e); }
+            foreach (KeyValuePair<double, double> e in d.Enemies) { if (e.Value <= app.Cfg.RingMaxKm && enShow.Count < 10) enShow.Add(e); }
+            for (int i = aiShow.Count - 1; i >= 0; i--) drawEn(aiShow[i], true);
+            for (int i = enShow.Count - 1; i >= 0; i--) drawEn(enShow[i], false);
             // 아군 비행장 전부: 파란 활주로 + 거리 (설정 > 링 표시에서 켜고 끔). 가장 가까운 곳이 진하게
             // 먼 곳부터 그려 가장 가까운 기지가 위로. 연료가 모자라 무지개로 깜빡일 땐 적 기지·미베보다도 위에 그림
             Action drawHomes = delegate
@@ -3171,7 +3640,7 @@ namespace WtHud
         {
             double v = Get(d);
             if (Words != null) return double.IsNaN(v) ? "---" : Words(v);
-            if (Id == "ab_time" && double.IsNaN(v)) return "AB 켜면 계산";
+            if (Id == "ab_time" && double.IsNaN(v)) return Lang.T("AB 켜면 계산");
             if (double.IsNaN(v) || double.IsInfinity(v)) return TimeFmt ? "--:--" : "---";
             if (TimeFmt)
             {
@@ -3219,54 +3688,55 @@ namespace WtHud
         static void D(string t, params string[] ids) { foreach (string id in ids) desc[id] = t; }
         static void InitDesc()
         {
-            D("계기판 속도계가 보여 주는 속도입니다.\n공기를 얼마나 세게 받는지를 나타내서, 기체 파괴 속도·실속 속도·조종이 무거워지는 정도가 모두 이 속도 기준입니다.\n높이 올라갈수록 실제 속도(TAS)보다 낮게 나옵니다.\n그림을 켜면 속도 창이 나오고, 기체 파괴 속도에 가까워지면 빨갛게 경고합니다.", "ias_kmh", "ias_mph", "ias_kt");
-            D("공기에 대한 실제 속도입니다.\n낮은 곳에서는 지시속도(IAS)와 거의 같고, 높이 올라갈수록 IAS보다 커집니다.\n적에게 다가가는 속도나 미사일이 닿는 거리를 생각할 때는 이 속도가 맞습니다.", "tas_kmh", "tas_mph", "tas_kt");
-            D("땅 위를 수평으로 나아가는 속도입니다.\n실제 속도(TAS)에서 위아래로 움직이는 부분을 뺀 값이라, 급상승·급강하 중에는 TAS보다 작습니다.", "gs_kmh");
-            D("소리 속도의 몇 배인지입니다. 1.00을 넘으면 초음속입니다.\n높이 올라갈수록 같은 km/h에서도 마하가 커집니다.", "mach");
-            D("바다 높이(해수면)를 기준으로 한 내 높이입니다.", "alt_m", "alt_ft");
-            D("바로 아래 땅이나 바다까지의 높이입니다.\n산 위를 날 때는 고도보다 작게 나와서, 낮게 날 때 땅에 부딪히지 않게 보는 값입니다.\n(레이더 고도계가 있는 기체만 나옵니다)", "ralt_m");
-            D("기수가 향한 방위입니다.\n0 = 북, 90 = 동, 180 = 남, 270 = 서", "hdg");
-            D("기체가 실제로 움직이는 방향이 수평에서 몇 도 위·아래인지입니다.\n+ 이면 올라가는 중, - 이면 내려가는 중입니다.\n그림을 켜면 화면에 비행 경로 표시가 나옵니다.", "fpa");
-            D("기수가 수평에서 몇 도 들려 있는지입니다. (상승각 + 받음각으로 계산)\n기수는 위를 보는데 상승각이 작으면, 공기를 세게 받으며 미끄러지듯 날고 있다는 뜻입니다.", "nose");
-            D("기수 방향과 실제로 나아가는 방향의 차이입니다.\n크게 당길수록 커지고, 선회는 잘 되지만 속도가 빨리 떨어집니다.\n너무 커지면 실속(날개가 힘을 잃음)합니다.", "aoa");
-            D("기체가 옆으로 미끄러지며 나는 각도입니다.\n러더를 밟거나 비틀어 날 때 커집니다. 0에 가까울수록 깔끔하게 나는 것입니다.", "aos");
-            D("날개가 좌우로 기울어진 각도입니다. (게임 계기의 자세계 값 · 일부 기체만 나옵니다)", "roll");
-            D("기수가 위아래로 들린 각도입니다. (게임 계기의 자세계 값 · 일부 기체만 나옵니다)", "pitch");
-            D("1초(또는 1분)에 얼마나 올라가는지입니다. - 이면 내려가는 중입니다.", "vy", "vy_fpm");
-            D("몸과 기체가 받는 힘이 평소(1G)의 몇 배인지입니다.\n수평으로 날면 1G, 세게 당길수록 커집니다.\n너무 크면 조종사가 기절하거나 날개가 부러질 수 있습니다.\n그림을 켜면 블랙아웃 게이지가 나옵니다. 편집 모드에서 게이지를 우클릭하면 가로/세로를 바꿀 수 있습니다.", "g");
-            D("1초에 속도가 얼마나 빨라지는지입니다. - 이면 느려지는 중입니다.", "accel");
-            D("1초에 몇 도씩 옆으로 구르는지입니다.", "rollrate");
-            D("1초에 몇 도씩 방향을 바꾸는지입니다. 클수록 빨리 돌아갑니다.\n지금 G와 속도로 계산합니다.", "turnrate");
-            D("지금처럼 돌 때 그리는 원의 반지름입니다. 작을수록 좁게 돌아갑니다.", "turnrad");
-            D("높이와 속도를 합친 에너지입니다. (무게 1kg당)\n클수록 싸울 때 쓸 수 있는 여유(올라가거나 빨라질 힘)가 많습니다.", "energy");
-            D("지금 에너지(높이+속도)가 늘고 있는지 줄고 있는지입니다.\n+ 이면 이대로 계속 빨라지거나 올라갈 수 있고, - 이면 속도나 높이를 잃고 있습니다.", "sep");
-            D("스로틀을 얼마나 밀었는지입니다. 100%를 넘으면 WEP·애프터버너입니다.", "thr");
-            D("플랩이 얼마나 내려와 있는지입니다. (0% = 접힘)", "flaps");
-            D("랜딩기어가 얼마나 내려와 있는지입니다. (0% = 접힘, 100% = 다 내려옴)", "gear");
-            D("에어브레이크가 얼마나 펴져 있는지입니다.", "airbrake");
-            D("플랩이 어느 단계인지 보여 줍니다: 접힘 / 전투 / 이륙 / 착륙.\n그림 칸에 키를 정하면 그 키를 누를 때마다 접힘 → 전투 → 이륙 → 착륙 → 접힘 순서로 바뀝니다 (출격할 때 접힘).\n기체마다 있는 단계가 다르면 설정 > 기타 > 플랩 단계에서 그 기체에 맞게 고릅니다 (예: 접힘 · 이륙).\n키를 안 정하면 게임이 알려 주는 플랩 % 로 어림합니다 (빠를 때는 게임이 플랩을 올려서 접힘으로 나옴).", "flaps_state");
-            D("게임의 받음각 제한이 켜져 있는지 보여 줍니다.\n게임은 이 값을 알려 주지 않아서, 이 줄의 그림 칸에 정한 키를 누를 때마다 켜짐↔꺼짐을 바꿔 기억합니다.\n그림 칸을 누르고 게임에서 쓰는 키를 누르면 정해집니다 (Esc 취소, Delete 지우기).\n출격할 때마다 \"기타\" 탭에 정한 처음 상태로 돌아갑니다. 키를 안 정하면 --- 로 나옵니다.", "aoa_lim");
-            D("에어브레이크가 접혀 있는지 펼쳐져 있는지 보여 줍니다.\n그림 칸에 키를 정하면 그 키를 누를 때마다 접힘 ↔ 펼침으로 바뀝니다 (출격할 때 접힘).\n키를 안 정하면 게임이 알려 주는 값으로 보여 주고, 펼쳐져 있으면 몇 % 펴졌는지도 나옵니다.", "airbrake_state");
-            D("조종면(에일러론·엘리베이터·러더)이 얼마나 움직였는지입니다.", "aileron", "elevator", "rudder");
-            D("엔진 회전수입니다.", "rpm");
-            D("엔진 출력(마력)입니다. 엔진이 여러 개면 모두 더한 값입니다. (프로펠러기)", "power");
-            D("엔진이 미는 힘(kgf)입니다. 엔진이 여러 개면 모두 더한 값입니다. (제트기)", "thrust");
-            D("프로펠러가 엔진 힘을 얼마나 잘 쓰고 있는지입니다.", "efficiency");
-            D("프로펠러 날개의 각도입니다.", "prop_pitch");
-            D("엔진이 빨아들이는 공기의 압력입니다. (과급기가 있는 피스톤 엔진)", "manifold");
-            D("엔진·오일·냉각수 온도입니다. 너무 오르면 엔진이 고장 나니, 라디에이터를 열거나 스로틀을 줄이세요.", "head_temp", "oil_temp", "water_temp");
-            D("연료와 공기를 섞는 비율입니다.", "mixture");
-            D("라디에이터가 얼마나 열려 있는지입니다. 열수록 잘 식지만 공기 저항이 늘어납니다.", "radiator");
-            D("남은 연료입니다.", "fuel_kg", "fuel_pct");
-            D("지금처럼 연료를 쓰면 연료가 바닥날 때까지 남은 시간입니다.\n스로틀을 잠깐 바꿔도 크게 튀지 않게, 연료 소모량을 10여 초에 걸쳐 천천히 따라갑니다.", "fuel_time");
-            D("지금 속도와 연료 소모로 앞으로 날아갈 수 있는 거리입니다.", "range");
-            D("애프터버너를 계속 켜 두면 연료가 바닥날 때까지 남은 시간입니다.\n기체마다 애프터버너 연료 소모량을 자동으로 재서 저장합니다. 처음 타는 기체는 애프터버너를 한 번 켜야 계산됩니다.", "ab_time");
-            D("미니맵에 보이는 적 중 가장 가까운 적까지의 거리입니다.\n(적기 링·레이더 탭의 \"미니맵 적기 표시\"를 켜야 나옵니다)", "enemy_near");
-            D("가장 가까운 아군 비행장(활주로 800 m 이상)까지의 거리입니다.\n그림을 켜면 귀환 게이지(막대 = 갈 수 있는 거리, 흰 눈금 = 비행장)가 나옵니다.\n링의 아군 기지(파란 활주로)는 설정 > 적기 링·레이더 > 비행장 표시에서 따로 켜고 끕니다.", "home_km");
-            D("지금 속도(진대기속도)로 가장 가까운 아군 비행장까지 곧장 가면 걸리는 시간입니다.", "home_eta");
-            D("남은 연료로 갈 수 있는 거리에서 비행장까지 거리를 뺀 값입니다. - 이면 연료가 모자랍니다.\n그림을 켜면 귀환 게이지가 나옵니다: 막대 = 갈 수 있는 거리, 흰 눈금 = 비행장.\n편집 모드에서 게이지를 우클릭하면 가로/세로를 바꿀 수 있습니다.", "home_margin");
-            D("아군 비행장(파란 활주로)·적 비행장(보라 활주로)·미베(빨간 폭탄)를 게임 화면 속 실제 자리에 거리와 함께 띄웁니다. 아군·적 가까운 곳 2개씩입니다 (아군이 먼저 간 미베는 뺌).\n화면 밖에 있으면 가장자리 화살표로 방향을 알려 줍니다.\n게임 오른쪽 위 나침반의 시야 부채꼴을 읽어서, 시점을 돌려도 따라갑니다.\n그림 스위치로 켜고 끕니다.", "ar_base");
-            D("화면 가운데 원에 적기 방향과 거리를 표시합니다. (미니맵 정보)\n링 크기·거리 색은 적기 링·레이더 탭에서 바꿉니다.", "ring");
+            D(Lang.T("계기판 속도계가 보여 주는 속도입니다.\n공기를 얼마나 세게 받는지를 나타내서, 기체 파괴 속도·실속 속도·조종이 무거워지는 정도가 모두 이 속도 기준입니다.\n높이 올라갈수록 실제 속도(TAS)보다 낮게 나옵니다.\n그림을 켜면 속도 창이 나오고, 기체 파괴 속도에 가까워지면 빨갛게 경고합니다."), "ias_kmh", "ias_mph", "ias_kt");
+            D(Lang.T("공기에 대한 실제 속도입니다.\n낮은 곳에서는 지시속도(IAS)와 거의 같고, 높이 올라갈수록 IAS보다 커집니다.\n적에게 다가가는 속도나 미사일이 닿는 거리를 생각할 때는 이 속도가 맞습니다."), "tas_kmh", "tas_mph", "tas_kt");
+            D(Lang.T("땅 위를 수평으로 나아가는 속도입니다.\n실제 속도(TAS)에서 위아래로 움직이는 부분을 뺀 값이라, 급상승·급강하 중에는 TAS보다 작습니다."), "gs_kmh");
+            D(Lang.T("소리 속도의 몇 배인지입니다. 1.00을 넘으면 초음속입니다.\n높이 올라갈수록 같은 km/h에서도 마하가 커집니다."), "mach");
+            D(Lang.T("바다 높이(해수면)를 기준으로 한 내 높이입니다."), "alt_m", "alt_ft");
+            D(Lang.T("바로 아래 땅이나 바다까지의 높이입니다.\n산 위를 날 때는 고도보다 작게 나와서, 낮게 날 때 땅에 부딪히지 않게 보는 값입니다.\n(레이더 고도계가 있는 기체만 나옵니다)"), "ralt_m");
+            D(Lang.T("기수가 향한 방위입니다.\n0 = 북, 90 = 동, 180 = 남, 270 = 서"), "hdg");
+            D(Lang.T("기체가 실제로 움직이는 방향이 수평에서 몇 도 위·아래인지입니다.\n+ 이면 올라가는 중, - 이면 내려가는 중입니다.\n그림을 켜면 화면에 비행 경로 표시가 나옵니다."), "fpa");
+            D(Lang.T("기수가 수평에서 몇 도 들려 있는지입니다. (상승각 + 받음각으로 계산)\n기수는 위를 보는데 상승각이 작으면, 공기를 세게 받으며 미끄러지듯 날고 있다는 뜻입니다."), "nose");
+            D(Lang.T("기수 방향과 실제로 나아가는 방향의 차이입니다.\n크게 당길수록 커지고, 선회는 잘 되지만 속도가 빨리 떨어집니다.\n너무 커지면 실속(날개가 힘을 잃음)합니다."), "aoa");
+            D(Lang.T("기체가 옆으로 미끄러지며 나는 각도입니다.\n러더를 밟거나 비틀어 날 때 커집니다. 0에 가까울수록 깔끔하게 나는 것입니다."), "aos");
+            D(Lang.T("날개가 좌우로 기울어진 각도입니다. (게임 계기의 자세계 값 · 일부 기체만 나옵니다)"), "roll");
+            D(Lang.T("기수가 위아래로 들린 각도입니다. (게임 계기의 자세계 값 · 일부 기체만 나옵니다)"), "pitch");
+            D(Lang.T("1초(또는 1분)에 얼마나 올라가는지입니다. - 이면 내려가는 중입니다."), "vy", "vy_fpm");
+            D(Lang.T("몸과 기체가 받는 힘이 평소(1G)의 몇 배인지입니다.\n수평으로 날면 1G, 세게 당길수록 커집니다.\n너무 크면 조종사가 기절하거나 날개가 부러질 수 있습니다.\n그림을 켜면 블랙아웃 게이지가 나옵니다. 편집 모드에서 게이지를 우클릭하면 가로/세로를 바꿀 수 있습니다."), "g");
+            D(Lang.T("1초에 속도가 얼마나 빨라지는지입니다. - 이면 느려지는 중입니다."), "accel");
+            D(Lang.T("1초에 몇 도씩 옆으로 구르는지입니다."), "rollrate");
+            D(Lang.T("1초에 몇 도씩 방향을 바꾸는지입니다. 클수록 빨리 돌아갑니다.\n지금 G와 속도로 계산합니다."), "turnrate");
+            D(Lang.T("지금처럼 돌 때 그리는 원의 반지름입니다. 작을수록 좁게 돌아갑니다."), "turnrad");
+            D(Lang.T("높이와 속도를 합친 에너지입니다. (무게 1kg당)\n클수록 싸울 때 쓸 수 있는 여유(올라가거나 빨라질 힘)가 많습니다."), "energy");
+            D(Lang.T("지금 에너지(높이+속도)가 늘고 있는지 줄고 있는지입니다.\n+ 이면 이대로 계속 빨라지거나 올라갈 수 있고, - 이면 속도나 높이를 잃고 있습니다."), "sep");
+            D(Lang.T("스로틀을 얼마나 밀었는지입니다. 100%를 넘으면 WEP·애프터버너입니다."), "thr");
+            D(Lang.T("플랩이 얼마나 내려와 있는지입니다. (0% = 접힘)"), "flaps");
+            D(Lang.T("랜딩기어가 얼마나 내려와 있는지입니다. (0% = 접힘, 100% = 다 내려옴)"), "gear");
+            D(Lang.T("에어브레이크가 얼마나 펴져 있는지입니다."), "airbrake");
+            D(Lang.T("플랩이 어느 단계인지 보여 줍니다: 접힘 / 전투 / 이륙 / 착륙.\n그림 칸에 키를 정하면 그 키를 누를 때마다 접힘 → 전투 → 이륙 → 착륙 → 접힘 순서로 바뀝니다 (출격할 때 접힘).\n기체마다 있는 단계가 다르면 설정 > 기타 > 플랩 단계에서 그 기체에 맞게 고릅니다 (예: 접힘 · 이륙).\n키를 안 정하면 게임이 알려 주는 플랩 % 로 어림합니다 (빠를 때는 게임이 플랩을 올려서 접힘으로 나옴)."), "flaps_state");
+            D(Lang.T("게임의 받음각 제한이 켜져 있는지 보여 줍니다.\n게임은 이 값을 알려 주지 않아서, 이 줄의 그림 칸에 정한 키를 누를 때마다 켜짐↔꺼짐을 바꿔 기억합니다.\n그림 칸을 누르고 게임에서 쓰는 키를 누르면 정해집니다 (Esc 취소, Delete 지우기).\n출격할 때마다 \"기타\" 탭에 정한 처음 상태로 돌아갑니다. 키를 안 정하면 --- 로 나옵니다."), "aoa_lim");
+            D(Lang.T("에어브레이크가 접혀 있는지 펼쳐져 있는지 보여 줍니다.\n그림 칸에 키를 정하면 그 키를 누를 때마다 접힘 ↔ 펼침으로 바뀝니다 (출격할 때 접힘).\n키를 안 정하면 게임이 알려 주는 값으로 보여 주고, 펼쳐져 있으면 몇 % 펴졌는지도 나옵니다."), "airbrake_state");
+            D(Lang.T("조종면(에일러론·엘리베이터·러더)이 얼마나 움직였는지입니다."), "aileron", "elevator", "rudder");
+            D(Lang.T("엔진 회전수입니다."), "rpm");
+            D(Lang.T("엔진 출력(마력)입니다. 엔진이 여러 개면 모두 더한 값입니다. (프로펠러기)"), "power");
+            D(Lang.T("엔진이 미는 힘(kgf)입니다. 엔진이 여러 개면 모두 더한 값입니다. (제트기)"), "thrust");
+            D(Lang.T("프로펠러가 엔진 힘을 얼마나 잘 쓰고 있는지입니다."), "efficiency");
+            D(Lang.T("프로펠러 날개의 각도입니다."), "prop_pitch");
+            D(Lang.T("엔진이 빨아들이는 공기의 압력입니다. (과급기가 있는 피스톤 엔진)"), "manifold");
+            D(Lang.T("엔진·오일·냉각수 온도입니다. 너무 오르면 엔진이 고장 나니, 라디에이터를 열거나 스로틀을 줄이세요."), "head_temp", "oil_temp", "water_temp");
+            D(Lang.T("연료와 공기를 섞는 비율입니다."), "mixture");
+            D(Lang.T("라디에이터가 얼마나 열려 있는지입니다. 열수록 잘 식지만 공기 저항이 늘어납니다."), "radiator");
+            D(Lang.T("남은 연료입니다."), "fuel_kg", "fuel_pct");
+            D(Lang.T("지금처럼 연료를 쓰면 연료가 바닥날 때까지 남은 시간입니다.\n스로틀을 잠깐 바꿔도 크게 튀지 않게, 연료 소모량을 10여 초에 걸쳐 천천히 따라갑니다."), "fuel_time");
+            D(Lang.T("지금 속도와 연료 소모로 앞으로 날아갈 수 있는 거리입니다."), "range");
+            D(Lang.T("애프터버너를 계속 켜 두면 연료가 바닥날 때까지 남은 시간입니다.\n기체마다 애프터버너 연료 소모량을 자동으로 재서 저장합니다. 처음 타는 기체는 애프터버너를 한 번 켜야 계산됩니다."), "ab_time");
+            D(Lang.T("미니맵에 보이는 적 중 가장 가까운 적까지의 거리입니다.\n(적기 링·레이더 탭의 \"미니맵 적기 표시\"를 켜야 나옵니다)"), "enemy_near");
+            D(Lang.T("가장 가까운 아군 비행장(활주로 800 m 이상)까지의 거리입니다.\n그림을 켜면 귀환 게이지(초록 = 지금 상태로 갈 수 있는 거리, 흰 눈금 = 비행장까지 거리, 둘 다 0~100 km)가 나옵니다.\n링의 아군 기지(파란 활주로)는 설정 > 적기 링·레이더 > 비행장 표시에서 따로 켜고 끕니다."), "home_km");
+            D(Lang.T("지금 속도(진대기속도)로 가장 가까운 아군 비행장까지 곧장 가면 걸리는 시간입니다."), "home_eta");
+            D(Lang.T("남은 연료로 갈 수 있는 거리에서 비행장까지 거리를 뺀 값입니다. - 이면 연료가 모자랍니다.\n그림을 켜면 귀환 게이지가 나옵니다: 초록이 흰 눈금을 넘으면 돌아갈 수 있습니다.\n편집 모드에서 게이지를 우클릭하면 가로/세로를 바꿀 수 있습니다."), "home_margin");
+            D(Lang.T("아군 비행장(파란 활주로)·적 비행장(보라 활주로)·미베(빨간 폭탄)를 게임 화면 속 실제 자리에 거리와 함께 띄웁니다. 아군·적 가까운 곳 2개씩입니다 (아군이 먼저 간 미베는 뺌).\n화면 밖에 있으면 가장자리 화살표로 방향을 알려 줍니다.\n게임 오른쪽 위 나침반의 시야 부채꼴을 읽어서, 시점을 돌려도 따라갑니다.\n그림 스위치로 켜고 끕니다."), "ar_base");
+            D(Lang.T("화면 가운데 원에 적기 방향과 거리를 표시합니다. (미니맵 정보)\n링 크기·거리 색은 적기 링·레이더 탭에서 바꿉니다."), "ring");
+            D(Lang.T("TWS 레이더가 훑는 범위를 게임 화면 위에 네모로 그립니다.\n게임 레이더 화면의 격자(좌우)와 왼쪽 괄호(위아래)를 읽어서, 레이더를 움직이면 따라갑니다. (0.2초쯤 늦게)\n범위가 화면 밖이면 가장자리 화살표로 알려 줍니다. 레이더 화면이 안 보이면 나오지 않습니다.\n그림 스위치로 켜고 끕니다."), "tws_scan");
         }
 
         static void A(string id, string name, string unit, string fmt, ValFn f, string graphic)
@@ -3284,10 +3754,10 @@ namespace WtHud
         static string FlapWords(double v)
         {
             int p = (int)Math.Round(v);
-            if (p <= 0) return "접힘";
-            if (p < 25) return "전투 " + p + "%";
-            if (p < 80) return "이륙 " + p + "%";
-            return "착륙 " + p + "%";
+            if (p <= 0) return Lang.T("접힘");
+            if (p < 25) return Lang.T("전투 ") + p + "%";
+            if (p < 80) return Lang.T("이륙 ") + p + "%";
+            return Lang.T("착륙 ") + p + "%";
         }
 
         static void T(string id, string name, ValFn f)
@@ -3299,69 +3769,71 @@ namespace WtHud
         static Inds()
         {
             InitDesc();
-            A("alt_m", "고도", "m", "0", delegate (HudData d) { return d.Alt; }, "alt");
-            A("alt_ft", "고도", "ft", "0", delegate (HudData d) { return d.Alt * 3.28084; }, null);
-            A("ralt_m", "레이더 고도", "m", "0", delegate (HudData d) { return RI(d, "radio_altitude"); }, null);
-            A("hdg", "나침반(방위)", "°", "000", delegate (HudData d) { return d.Hdg; }, "hdg");
-            A("ias_kmh", "지시대기속도(IAS)", "km/h", "0", delegate (HudData d) { return d.Ias; }, "spd");
-            A("ias_mph", "지시대기속도(IAS)", "mph", "0", delegate (HudData d) { return d.Ias * 0.621371; }, null);
-            A("ias_kt", "지시대기속도(IAS)", "노트", "0", delegate (HudData d) { return d.Ias * 0.539957; }, null);
-            A("tas_kmh", "진대기속도(TAS)", "km/h", "0", delegate (HudData d) { return d.Tas; }, null);
-            A("tas_mph", "진대기속도(TAS)", "mph", "0", delegate (HudData d) { return d.Tas * 0.621371; }, null);
-            A("tas_kt", "진대기속도(TAS)", "노트", "0", delegate (HudData d) { return d.Tas * 0.539957; }, null);
-            A("gs_kmh", "수평 속도", "km/h", "0", Gs, null);
-            A("mach", "마하", "", "0.00", delegate (HudData d) { return d.Mach; }, null);
-            A("aoa", "받음각", "°", "0.0", delegate (HudData d) { return d.Aoa; }, null);
-            A("aos", "옆미끄럼각", "°", "0.0", delegate (HudData d) { return R(d, "AoS, deg"); }, null);
-            A("roll", "롤 각", "°", "0", delegate (HudData d) { return RI(d, "aviahorizon_roll"); }, null);
-            A("pitch", "피치 각", "°", "0", delegate (HudData d) { return RI(d, "aviahorizon_pitch"); }, null);
-            A("fpa", "상승각(비행경로)", "°", "0.0", Fpa, "fpm");
-            A("nose", "기수각(피치)", "°", "0.0", delegate (HudData d) { return ClimbItem.NosePitch(d, Fpa(d)); }, null);
-            A("vy", "상승률", "m/s", "0.0", delegate (HudData d) { return d.Vy; }, null);
-            A("vy_fpm", "상승률", "ft/min", "0", delegate (HudData d) { return d.Vy * 196.85; }, null);
-            A("accel", "가속도", "m/s²", "0.0", delegate (HudData d) { return d.Accel; }, null);
-            A("g", "하중 배수(G)", "", "0.0", delegate (HudData d) { return d.G; }, "gbar");
-            A("rollrate", "롤 속도", "°/s", "0", delegate (HudData d) { return R(d, "Wx, deg/s"); }, null);
-            A("turnrate", "선회율", "°/s", "0.0", TurnRate, null);
-            A("turnrad", "선회 반경", "m", "0", TurnRad, null);
-            A("energy", "비에너지", "J/kg", "0", delegate (HudData d) { double v = d.Tas / 3.6; return 9.81 * d.Alt + v * v / 2; }, null);
-            A("sep", "비잉여 출력(SEP)", "m/s", "0", delegate (HudData d) { return d.Sep; }, null);
-            A("thr", "스로틀", "%", "0", delegate (HudData d) { return d.Thr; }, null);
-            A("flaps", "플랩", "%", "0", delegate (HudData d) { return R(d, "flaps, %"); }, null);
-            A("gear", "랜딩기어", "%", "0", delegate (HudData d) { return R(d, "gear, %"); }, null);
-            A("airbrake", "에어브레이크", "%", "0", delegate (HudData d) { return R(d, "airbrake, %"); }, null);
-            W("flaps_state", "플랩 상태", delegate (HudData d) { return App.FlapKeyMode ? App.FlapStage : R(d, "flaps, %"); },
+            A("alt_m", Lang.T("고도"), "m", "0", delegate (HudData d) { return d.Alt; }, "alt");
+            A("alt_ft", Lang.T("고도"), "ft", "0", delegate (HudData d) { return d.Alt * 3.28084; }, null);
+            A("ralt_m", Lang.T("레이더 고도"), "m", "0", delegate (HudData d) { return RI(d, "radio_altitude"); }, null);
+            A("hdg", Lang.T("나침반(방위)"), "°", "000", delegate (HudData d) { return d.Hdg; }, "hdg");
+            A("ias_kmh", Lang.T("지시대기속도(IAS)"), "km/h", "0", delegate (HudData d) { return d.Ias; }, "spd");
+            A("ias_mph", Lang.T("지시대기속도(IAS)"), "mph", "0", delegate (HudData d) { return d.Ias * 0.621371; }, null);
+            A("ias_kt", Lang.T("지시대기속도(IAS)"), Lang.T("노트"), "0", delegate (HudData d) { return d.Ias * 0.539957; }, null);
+            A("tas_kmh", Lang.T("진대기속도(TAS)"), "km/h", "0", delegate (HudData d) { return d.Tas; }, null);
+            A("tas_mph", Lang.T("진대기속도(TAS)"), "mph", "0", delegate (HudData d) { return d.Tas * 0.621371; }, null);
+            A("tas_kt", Lang.T("진대기속도(TAS)"), Lang.T("노트"), "0", delegate (HudData d) { return d.Tas * 0.539957; }, null);
+            A("gs_kmh", Lang.T("수평 속도"), "km/h", "0", Gs, null);
+            A("mach", Lang.T("마하"), "", "0.00", delegate (HudData d) { return d.Mach; }, null);
+            A("aoa", Lang.T("받음각"), "°", "0.0", delegate (HudData d) { return d.Aoa; }, null);
+            A("aos", Lang.T("옆미끄럼각"), "°", "0.0", delegate (HudData d) { return R(d, "AoS, deg"); }, null);
+            A("roll", Lang.T("롤 각"), "°", "0", delegate (HudData d) { return RI(d, "aviahorizon_roll"); }, null);
+            A("pitch", Lang.T("피치 각"), "°", "0", delegate (HudData d) { return RI(d, "aviahorizon_pitch"); }, null);
+            A("fpa", Lang.T("상승각(비행경로)"), "°", "0.0", Fpa, "fpm");
+            A("nose", Lang.T("기수각(피치)"), "°", "0.0", delegate (HudData d) { return ClimbItem.NosePitch(d, Fpa(d)); }, null);
+            A("vy", Lang.T("상승률"), "m/s", "0.0", delegate (HudData d) { return d.Vy; }, null);
+            A("vy_fpm", Lang.T("상승률"), "ft/min", "0", delegate (HudData d) { return d.Vy * 196.85; }, null);
+            A("accel", Lang.T("가속도"), "m/s²", "0.0", delegate (HudData d) { return d.Accel; }, null);
+            A("g", Lang.T("하중 배수(G)"), "", "0.0", delegate (HudData d) { return d.G; }, "gbar");
+            A("rollrate", Lang.T("롤 속도"), "°/s", "0", delegate (HudData d) { return R(d, "Wx, deg/s"); }, null);
+            A("turnrate", Lang.T("선회율"), "°/s", "0.0", TurnRate, null);
+            A("turnrad", Lang.T("선회 반경"), "m", "0", TurnRad, null);
+            A("energy", Lang.T("비에너지"), "J/kg", "0", delegate (HudData d) { double v = d.Tas / 3.6; return 9.81 * d.Alt + v * v / 2; }, null);
+            A("sep", Lang.T("비잉여 출력(SEP)"), "m/s", "0", delegate (HudData d) { return d.Sep; }, null);
+            A("thr", Lang.T("스로틀"), "%", "0", delegate (HudData d) { return d.Thr; }, null);
+            A("flaps", Lang.T("플랩"), "%", "0", delegate (HudData d) { return R(d, "flaps, %"); }, null);
+            A("gear", Lang.T("랜딩기어"), "%", "0", delegate (HudData d) { return R(d, "gear, %"); }, null);
+            A("airbrake", Lang.T("에어브레이크"), "%", "0", delegate (HudData d) { return R(d, "airbrake, %"); }, null);
+            W("flaps_state", Lang.T("플랩 상태"), delegate (HudData d) { return App.FlapKeyMode ? App.FlapStage : R(d, "flaps, %"); },
                 delegate (double v) { return App.FlapKeyMode ? App.FlapSeq[Math.Max(0, Math.Min(App.FlapSeq.Length - 1, (int)v))] : FlapWords(v); });
-            W("aoa_lim", "받음각 제한", delegate (HudData d) { return App.AoaLimState; }, delegate (double v) { return v >= 0.5 ? "켜짐" : "꺼짐"; });
-            W("airbrake_state", "에어브레이크 상태", delegate (HudData d) { return App.AbKeyMode ? App.AbOn : R(d, "airbrake, %"); },
-                delegate (double v) { int p = (int)Math.Round(v); return App.AbKeyMode ? (p > 0 ? "펼침" : "접힘") : p <= 0 ? "접힘" : "펼침 " + p + "%"; });
-            A("aileron", "에일러론", "%", "0", delegate (HudData d) { return R(d, "aileron, %"); }, null);
-            A("elevator", "엘리베이터", "%", "0", delegate (HudData d) { return R(d, "elevator, %"); }, null);
-            A("rudder", "러더", "%", "0", delegate (HudData d) { return R(d, "rudder, %"); }, null);
+            W("aoa_lim", Lang.T("받음각 제한"), delegate (HudData d) { return App.AoaLimState; }, delegate (double v) { return v >= 0.5 ? Lang.T("켜짐") : Lang.T("꺼짐"); });
+            W("airbrake_state", Lang.T("에어브레이크 상태"), delegate (HudData d) { return App.AbKeyMode ? App.AbOn : R(d, "airbrake, %"); },
+                delegate (double v) { int p = (int)Math.Round(v); return App.AbKeyMode ? (p > 0 ? Lang.T("펼침") : Lang.T("접힘")) : p <= 0 ? Lang.T("접힘") : Lang.T("펼침 ") + p + "%"; });
+            A("aileron", Lang.T("에일러론"), "%", "0", delegate (HudData d) { return R(d, "aileron, %"); }, null);
+            A("elevator", Lang.T("엘리베이터"), "%", "0", delegate (HudData d) { return R(d, "elevator, %"); }, null);
+            A("rudder", Lang.T("러더"), "%", "0", delegate (HudData d) { return R(d, "rudder, %"); }, null);
             A("rpm", "RPM", "", "0", delegate (HudData d) { return R(d, "RPM 1"); }, null);
-            A("power", "출력", "마력", "0", delegate (HudData d) { return Sum(d, "power ", ", hp"); }, null);
-            A("thrust", "추력", "kgf", "0", delegate (HudData d) { return Sum(d, "thrust ", ", kgs"); }, null);
-            A("efficiency", "프로펠러 효율", "%", "0", delegate (HudData d) { return R(d, "efficiency 1, %"); }, null);
-            A("prop_pitch", "프로펠러 피치", "°", "0.0", delegate (HudData d) { return R(d, "pitch 1, deg"); }, null);
-            A("manifold", "흡기 압력", "atm", "0.00", delegate (HudData d) { return R(d, "manifold pressure 1, atm"); }, null);
-            A("head_temp", "엔진 온도", "°C", "0", delegate (HudData d) { return R(d, "head temp 1, C"); }, null);
-            A("oil_temp", "오일 온도", "°C", "0", delegate (HudData d) { return R(d, "oil temp 1, C"); }, null);
-            A("water_temp", "냉각수 온도", "°C", "0", delegate (HudData d) { return R(d, "water temp 1, C"); }, null);
-            A("mixture", "혼합비", "%", "0", delegate (HudData d) { return R(d, "mixture 1, %"); }, null);
-            A("radiator", "라디에이터", "%", "0", delegate (HudData d) { return R(d, "radiator 1, %"); }, null);
-            A("fuel_kg", "연료", "kg", "0", delegate (HudData d) { return d.Fuel; }, null);
-            A("fuel_pct", "연료", "%", "0", delegate (HudData d) { double f0 = App.FuelStart > 0 ? App.FuelStart : R(d, "Mfuel0, kg"); return f0 > 0 ? d.Fuel / f0 * 100 : double.NaN; }, null);   // 기준 = 출격할 때 실은 연료 (= 100%)
-            T("fuel_time", "연료 남은시간(현재속도)", delegate (HudData d) { return d.FuelTime; });
-            A("range", "갈 수 있는 거리", "km", "0", delegate (HudData d) { return d.RangeKm; }, null);
-            T("ab_time", "연료 남은시간(애프터버너)", delegate (HudData d) { return d.AbTime; });
-            A("enemy_near", "가장 가까운 적", "km", "0.0", delegate (HudData d) { return d.Enemies.Count > 0 ? d.Enemies[0].Value : double.NaN; }, null);
-            A("home_km", "아군 비행장까지", "km", "0", delegate (HudData d) { return d.HomeKm; }, "homebar");
-            T("home_eta", "비행장 도착까지", delegate (HudData d) { return HomeBarItem.EtaSec(d); });
-            A("home_margin", "연료 여유 거리", "km", "+0;-0;0", delegate (HudData d) { return d.RangeKm - d.HomeKm; }, null);
+            A("power", Lang.T("출력"), Lang.T("마력"), "0", delegate (HudData d) { return Sum(d, "power ", ", hp"); }, null);
+            A("thrust", Lang.T("추력"), "kgf", "0", delegate (HudData d) { return Sum(d, "thrust ", ", kgs"); }, null);
+            A("efficiency", Lang.T("프로펠러 효율"), "%", "0", delegate (HudData d) { return R(d, "efficiency 1, %"); }, null);
+            A("prop_pitch", Lang.T("프로펠러 피치"), "°", "0.0", delegate (HudData d) { return R(d, "pitch 1, deg"); }, null);
+            A("manifold", Lang.T("흡기 압력"), "atm", "0.00", delegate (HudData d) { return R(d, "manifold pressure 1, atm"); }, null);
+            A("head_temp", Lang.T("엔진 온도"), "°C", "0", delegate (HudData d) { return R(d, "head temp 1, C"); }, null);
+            A("oil_temp", Lang.T("오일 온도"), "°C", "0", delegate (HudData d) { return R(d, "oil temp 1, C"); }, null);
+            A("water_temp", Lang.T("냉각수 온도"), "°C", "0", delegate (HudData d) { return R(d, "water temp 1, C"); }, null);
+            A("mixture", Lang.T("혼합비"), "%", "0", delegate (HudData d) { return R(d, "mixture 1, %"); }, null);
+            A("radiator", Lang.T("라디에이터"), "%", "0", delegate (HudData d) { return R(d, "radiator 1, %"); }, null);
+            A("fuel_kg", Lang.T("연료"), "kg", "0", delegate (HudData d) { return d.Fuel; }, null);
+            A("fuel_pct", Lang.T("연료"), "%", "0", delegate (HudData d) { double f0 = App.FuelStart > 0 ? App.FuelStart : R(d, "Mfuel0, kg"); return f0 > 0 ? d.Fuel / f0 * 100 : double.NaN; }, null);   // 기준 = 출격할 때 실은 연료 (= 100%)
+            T("fuel_time", Lang.T("연료 남은시간(현재속도)"), delegate (HudData d) { return d.FuelTime; });
+            A("range", Lang.T("갈 수 있는 거리"), "km", "0", delegate (HudData d) { return d.RangeKm; }, null);
+            T("ab_time", Lang.T("연료 남은시간(애프터버너)"), delegate (HudData d) { return d.AbTime; });
+            A("enemy_near", Lang.T("가장 가까운 적"), "km", "0.0", delegate (HudData d) { return d.Enemies.Count > 0 ? d.Enemies[0].Value : double.NaN; }, null);
+            A("home_km", Lang.T("아군 비행장까지"), "km", "0", delegate (HudData d) { return d.HomeKm; }, "homebar");
+            T("home_eta", Lang.T("비행장 도착까지"), delegate (HudData d) { return HomeBarItem.EtaSec(d); });
+            A("home_margin", Lang.T("연료 여유 거리"), "km", "+0;-0;0", delegate (HudData d) { return d.RangeKm - d.HomeKm; }, null);
             byId["home_margin"].Graphic = "homebar";
-            A("ar_base", "비행장 하늘 표시 (AR)", "km", "0", delegate (HudData d) { return d.HomeKm; }, "arF0");
-            A("ring", "적기 방향 링", "", "", delegate (HudData d) { return double.NaN; }, "ring");
+            A("ar_base", Lang.T("비행장 하늘 표시 (AR)"), "km", "0", delegate (HudData d) { return d.HomeKm; }, "arF0");
+            A("ring", Lang.T("적기 방향 링"), "", "", delegate (HudData d) { return double.NaN; }, "ring");
             byId["ring"].TextOk = false;
+            A("tws_scan", Lang.T("TWS 레이더 범위 (BETA)"), "", "", delegate (HudData d) { return double.NaN; }, "twsbox");
+            byId["tws_scan"].TextOk = false;
         }
     }
 
@@ -3376,7 +3848,7 @@ namespace WtHud
     class TextItem : HudItem
     {
         readonly int grp;
-        public TextItem(App a, int g) : base(a, Settings.TextKey(g), "글자 그룹 " + g) { grp = g; }
+        public TextItem(App a, int g) : base(a, Settings.TextKey(g), Lang.T("글자 그룹 ") + g) { grp = g; }
         const float BaseW = 340;
         static float Step { get { return 32 * Painter.TextMul; } }
 
@@ -3403,6 +3875,490 @@ namespace WtHud
     }
 
     // ---------------- 설정 ----------------
+    // ---------------- 채팅 자동 번역 (2026-12-16) ----------------
+    // 게임 채팅(127.0.0.1:8111/gamechat)을 0.7초마다 읽어 다른 나라 말이면 구글 번역(translate.googleapis.com)으로 한글로 바꿈.
+    // 번역에 보내는 것은 채팅 글만 (보낸 사람 이름은 안 보냄). 번역 칸이 게임 채팅창을 덮으므로 한글 채팅도 그대로 같이 보여 줌
+    class ChatLine { public string Who, Text, Mode; public bool Enemy, Translated, Radio; public int Sec = -1; public int At = Environment.TickCount; }
+
+    class ChatTranslator
+    {
+        public volatile bool On;
+        public volatile int Total;   // 지금까지 들어온 줄 수 (스크롤 자리 유지용)
+        public volatile int LastAt = Environment.TickCount - 100000;   // 마지막 채팅이 들어온 때
+        readonly object lk = new object();
+        readonly List<ChatLine> lines = new List<ChatLine>();
+        readonly Dictionary<string, string> cache = new Dictionary<string, string>();
+        long lastId = -1;
+        int polls, lastSec = -1;
+        public const int Keep = 100;
+
+        public void Start()
+        {
+            try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; } catch { }   // TLS 1.2
+            Thread t = new Thread(Loop); t.IsBackground = true; t.Name = "chattr"; t.Start();
+        }
+
+        // 보여 줄 줄: 항상 보이게 (사라지지 않음). 최근 100개, 새 전투가 되면 비움
+        public List<ChatLine> Live() { lock (lk) return new List<ChatLine>(lines); }
+
+        class Wc2 : WebClient
+        {
+            public int Ms = 900;
+            protected override WebRequest GetWebRequest(Uri a)
+            {
+                WebRequest r = base.GetWebRequest(a); r.Timeout = Ms;
+                HttpWebRequest h = r as HttpWebRequest; if (h != null) h.ReadWriteTimeout = Ms;
+                return r;
+            }
+        }
+
+        void Loop()
+        {
+            while (true)
+            {
+                Thread.Sleep(700);
+                if (!On) { lastId = -1; continue; }
+                try { Poll(); } catch (WebException) { Thread.Sleep(1000); }   // 게임이 바쁘면 가끔 시간 초과: 기록 안 남김
+                catch (Exception ex) { Program.Log(ex); Thread.Sleep(2000); }
+            }
+        }
+
+        void Poll()
+        {
+            string js;
+            bool full = lastId < 0 || ++polls % 10 == 0;   // 가끔 처음부터 읽어 새 전투(번호가 다시 1부터)인지 봄
+            using (Wc2 w = new Wc2()) { w.Encoding = Encoding.UTF8; js = w.DownloadString("http://127.0.0.1:8111/gamechat?lastId=" + (full ? 0 : lastId)); }
+            List<object> arr = MiniJson.Parse(js) as List<object>;
+            if (arr == null) return;
+            long maxId = -1;
+            List<Dictionary<string, object>> msgs = new List<Dictionary<string, object>>();
+            foreach (object o in arr)
+            {
+                Dictionary<string, object> m = o as Dictionary<string, object>;
+                if (m == null) continue;
+                long id = (long)MiniJson.Num(m, "id"); if (id > maxId) maxId = id;
+                msgs.Add(m);
+            }
+            bool first = lastId < 0;
+            // 새 전투: 채팅 목록이 비었거나(격납고·새 전투 시작) 번호가 줄었음 → 지난 전투 채팅은 지움
+            // (전엔 목록이 빈 경우를 못 봐서 전판 채팅이 그대로 남았음, 2026-12-16)
+            if (full && !first && maxId < lastId) { lastId = maxId < 0 ? 0 : -1; lastSec = -1; lock (lk) lines.Clear(); return; }
+            if (first) lastId = 0;   // 켤 때 이번 전투에 이미 있던 채팅도 보여 줌 (게임 채팅창을 덮으니까)
+            foreach (Dictionary<string, object> m in msgs)
+            {
+                long id = (long)MiniJson.Num(m, "id");
+                if (id <= lastId) continue;
+                lastId = id;
+                string msg = MiniJson.Str(m, "msg");
+                if (string.IsNullOrEmpty(msg)) continue;
+                // 라디오 명령의 위치 꼬리표는 게임 색 코드로 옴: "지원이 필요하다!<color=#FF96966E> [F4, 고도 6600 m]</color>" (2026-12-16 확인) → 코드는 지우고 라디오로 봄
+                bool tagged = msg.IndexOf("<color", StringComparison.OrdinalIgnoreCase) >= 0;
+                msg = System.Text.RegularExpressions.Regex.Replace(msg, @"</?color[^>]*>", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                msg = System.Text.RegularExpressions.Regex.Replace(msg, @"\s{2,}", " ").Trim();
+                if (msg.Length == 0) continue;
+                ChatLine c = new ChatLine();
+                c.Who = MiniJson.Str(m, "sender"); c.Mode = MiniJson.Str(m, "mode"); c.Text = msg;
+                object en; c.Enemy = m.TryGetValue("enemy", out en) && en is bool && (bool)en;
+                double sec = MiniJson.Num(m, "time"); c.Sec = sec >= 0 ? (int)sec : -1;
+                // 전투 시간이 크게 거꾸로 가면(30초 넘게) 새 전투 → 지난 채팅 지움 (번호가 이어지는 경우 대비)
+                if (c.Sec >= 0 && lastSec >= 0 && c.Sec < lastSec - 30) lock (lk) lines.Clear();
+                if (c.Sec >= 0) lastSec = c.Sec;
+                c.Radio = (tagged && (c.Mode ?? "").IndexOf("전체") < 0) || IsRadio(c.Mode, msg);
+                if (!c.Radio && NeedsTr(msg)) { string tr = Translate(msg); if (!string.IsNullOrEmpty(tr)) { c.Text = tr; c.Translated = true; } }
+                lock (lk) { lines.Add(c); while (lines.Count > Keep) lines.RemoveAt(0); }
+                Total++; LastAt = Environment.TickCount;
+            }
+        }
+
+        // 라디오 명령: 게임 자료에 따로 표시가 없음 (2026-12-16 확인: { "msg": "D 지점에 대해 공격개시!", "mode": "아군" } 일반 채팅과 같은 모양).
+        // 라디오 글은 보낸 사람이 외국인이어도 내 게임 언어(한글)로 오고 정해진 문장이라, 아군 채팅 + 한글 + (느낌표로 끝남 또는 라디오 낱말)로 알아봄
+        static readonly string[] radioWords = { "지점", "공격개시", "공격 개시", "따라", "지원", "도와", "엄호", "후퇴", "알겠", "알았", "부정", "거절", "감사", "고마", "미안", "죄송", "잘했", "적 발견", "적발견", "정찰", "재장전", "수리", "점령", "방어", "집결", "대기", "확인" };
+        static bool IsRadio(string mode, string msg)
+        {
+            if (string.IsNullOrEmpty(msg) || mode == null || mode.IndexOf("전체") >= 0 || mode.IndexOf("All", StringComparison.OrdinalIgnoreCase) >= 0) return false;
+            int letters = 0, hangul = 0;
+            foreach (char ch in msg) { if (ch >= 0xAC00 && ch <= 0xD7A3) { hangul++; letters++; } else if (char.IsLetter(ch)) letters++; }
+            if (hangul < 2 || hangul * 3 < letters * 2) return false;
+            string t = msg.Trim();
+            if (t.EndsWith("!")) return true;
+            foreach (string w in radioWords) if (t.IndexOf(w) >= 0) return true;
+            return false;
+        }
+
+        // 한글이 많거나 글자가 없으면(숫자·기호만) 번역 안 함
+        static bool NeedsTr(string s)
+        {
+            int letters = 0, hangul = 0;
+            foreach (char ch in s)
+            {
+                if (ch >= 0xAC00 && ch <= 0xD7A3 || ch >= 0x3130 && ch <= 0x318F) { hangul++; letters++; }
+                else if (char.IsLetter(ch)) letters++;
+            }
+            return letters >= 2 && hangul * 3 < letters;
+        }
+
+        // 내 채팅 영어로: 캐시 없이 한 번 번역 (실패하면 null)
+        public static string TranslateTo(string s, string tl)
+        {
+            try
+            {
+                try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; } catch { }
+                string url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=" + tl + "&dt=t&q=" + Uri.EscapeDataString(s);
+                string js;
+                using (Wc2 w = new Wc2()) { w.Ms = 5000; w.Encoding = Encoding.UTF8; js = w.DownloadString(url); }
+                List<object> root = MiniJson.Parse(js) as List<object>;
+                List<object> segs = root != null && root.Count > 0 ? root[0] as List<object> : null;
+                if (segs == null) return null;
+                StringBuilder sb = new StringBuilder();
+                foreach (object so in segs) { List<object> sg = so as List<object>; if (sg != null && sg.Count > 0 && sg[0] is string) sb.Append((string)sg[0]); }
+                string t = sb.ToString().Trim();
+                return t.Length > 0 ? t : null;
+            }
+            catch (WebException) { return null; }
+            catch (Exception ex) { Program.Log(ex); return null; }
+        }
+
+        string Translate(string s)
+        {
+            lock (cache) { string c; if (cache.TryGetValue(s, out c)) return c; }
+            string res = null;
+            try
+            {
+                string url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ko&dt=t&q=" + Uri.EscapeDataString(s);
+                string js;
+                using (Wc2 w = new Wc2()) { w.Ms = 4000; w.Encoding = Encoding.UTF8; js = w.DownloadString(url); }
+                List<object> root = MiniJson.Parse(js) as List<object>;
+                if (root != null && root.Count > 2)
+                {
+                    string lang = root[2] as string;
+                    List<object> segs = root[0] as List<object>;
+                    if (segs != null && lang != "ko")
+                    {
+                        StringBuilder sb = new StringBuilder();
+                        foreach (object so in segs) { List<object> sg = so as List<object>; if (sg != null && sg.Count > 0 && sg[0] is string) sb.Append((string)sg[0]); }
+                        string t = sb.ToString().Trim();
+                        if (t.Length > 0 && !string.Equals(t, s.Trim(), StringComparison.OrdinalIgnoreCase)) res = t;
+                    }
+                    if (res == null) res = "";
+                }
+            }
+            catch (WebException) { return null; }
+            catch (Exception ex) { Program.Log(ex); return null; }
+            if (res != null) lock (cache) { if (cache.Count > 500) cache.Clear(); cache[s] = res; }
+            return res;
+        }
+    }
+
+    // 마우스 휠 전역 후킹: Alt 를 누른 채(게임에서 마우스 커서가 나올 때) 번역 칸 위에서 휠을 굴리면 채팅을 위아래로 넘김
+    static class WheelHook
+    {
+        delegate IntPtr Proc(int code, IntPtr w, IntPtr l);
+        [DllImport("user32.dll")] static extern IntPtr SetWindowsHookEx(int id, Proc p, IntPtr mod, uint tid);
+        [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr h, int c, IntPtr w, IntPtr l);
+        [DllImport("kernel32.dll")] static extern IntPtr GetModuleHandle(string n);
+        [StructLayout(LayoutKind.Sequential)] struct MSLL { public int x, y; public uint data, flags, time; public IntPtr extra; }
+        static Proc keep; static IntPtr hook;
+        public static Func<int, int, int, bool> OnWheel;   // (x, y, 휠 값) → true 면 게임에 안 넘김
+        public static void Install()
+        {
+            if (hook != IntPtr.Zero) return;
+            keep = Cb;
+            hook = SetWindowsHookEx(14, keep, GetModuleHandle(null), 0);   // WH_MOUSE_LL
+        }
+        static IntPtr Cb(int c, IntPtr w, IntPtr l)
+        {
+            if (c >= 0 && (int)w == 0x020A && OnWheel != null)
+            {
+                try
+                {
+                    MSLL m = (MSLL)Marshal.PtrToStructure(l, typeof(MSLL));
+                    int delta = (short)((m.data >> 16) & 0xFFFF);
+                    if (OnWheel(m.x, m.y, delta)) return (IntPtr)1;
+                }
+                catch { }
+            }
+            return CallNextHookEx(hook, c, w, l);
+        }
+    }
+
+    // 아주 작은 JSON 읽기 (게임 채팅·번역 응답용): 객체 = Dictionary, 배열 = List, 문자열, 숫자(double), true/false, null
+    static class MiniJson
+    {
+        public static object Parse(string s) { int i = 0; return Val(s, ref i); }
+        public static double Num(Dictionary<string, object> m, string k) { object o; return m.TryGetValue(k, out o) && o is double ? (double)o : -1; }
+        public static string Str(Dictionary<string, object> m, string k) { object o; return m.TryGetValue(k, out o) ? o as string : null; }
+        static void Ws(string s, ref int i) { while (i < s.Length && char.IsWhiteSpace(s[i])) i++; }
+        static object Val(string s, ref int i)
+        {
+            Ws(s, ref i);
+            if (i >= s.Length) return null;
+            char c = s[i];
+            if (c == '{')
+            {
+                Dictionary<string, object> d = new Dictionary<string, object>(); i++;
+                while (true)
+                {
+                    Ws(s, ref i); if (i >= s.Length) return d;
+                    if (s[i] == '}') { i++; return d; }
+                    if (s[i] == ',') { i++; continue; }
+                    string k = Str(s, ref i); Ws(s, ref i); if (i < s.Length && s[i] == ':') i++;
+                    d[k ?? ""] = Val(s, ref i);
+                }
+            }
+            if (c == '[')
+            {
+                List<object> l = new List<object>(); i++;
+                while (true)
+                {
+                    Ws(s, ref i); if (i >= s.Length) return l;
+                    if (s[i] == ']') { i++; return l; }
+                    if (s[i] == ',') { i++; if (i < s.Length && (s[i] == ',' || s[i] == ']')) l.Add(null); continue; }
+                    l.Add(Val(s, ref i));
+                }
+            }
+            if (c == '"') return Str(s, ref i);
+            int st = i; while (i < s.Length && ",]} \t\r\n".IndexOf(s[i]) < 0) i++;
+            string w = s.Substring(st, i - st);
+            if (w == "true") return true; if (w == "false") return false; if (w == "null" || w.Length == 0) return null;
+            double v; return double.TryParse(w, NumberStyles.Float, CultureInfo.InvariantCulture, out v) ? (object)v : null;
+        }
+        static string Str(string s, ref int i)
+        {
+            if (i >= s.Length || s[i] != '"') return null;
+            StringBuilder sb = new StringBuilder(); i++;
+            while (i < s.Length && s[i] != '"')
+            {
+                char c = s[i++];
+                if (c != '\\' || i >= s.Length) { sb.Append(c); continue; }
+                char e = s[i++];
+                switch (e)
+                {
+                    case 'n': sb.Append('\n'); break;
+                    case 't': sb.Append('\t'); break;
+                    case 'r': break;
+                    case 'b': case 'f': break;
+                    case 'u':
+                        if (i + 4 <= s.Length) { int cp; if (int.TryParse(s.Substring(i, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out cp)) sb.Append((char)cp); i += 4; }
+                        break;
+                    default: sb.Append(e); break;
+                }
+            }
+            i++;
+            return sb.ToString();
+        }
+    }
+
+    // 게임 채팅창(2560x1440 에서 x 14~662, y 1188~1398) 위를 어두운 칸으로 덮고 그 위에 채팅을 한글로 (항상 보임).
+    // 새 채팅이 아래. 칸을 넘는 오래된 채팅은 통째로 안 그림(줄 중간에서 안 잘림). 한 채팅이 길면 폭에 맞춰 줄 바꿈.
+    // Alt + 휠(칸 위) = 지난 채팅 보기. HUD 전체 크기 설정과 상관없이 게임 채팅창 크기에 맞춤
+    class ChatTrItem : HudItem
+    {
+        public ChatTrItem(App a) : base(a, "chattr", Lang.T("채팅 번역")) { }
+        public const float W = 648, H = 210, Fs = 17, Lh = 22;
+        float K { get { return Math.Max(0.1f, app.Cfg.Scale * Cfg.Scale); } }   // 이 배율을 되돌려 게임 채팅창 크기 그대로
+        protected override SizeF BaseSize { get { return new SizeF(W / K, H / K); } }
+        protected override bool FreeResize { get { return false; } }
+        public override bool UseBackdrop { get { return false; } }
+        // 게임 채팅처럼: 새 채팅이 오면 10초 보이다가 1초 동안 흐려지며 사라짐, Alt 를 누르고 있으면 계속 보임 (사용자 요청 2026-12-16)
+        public const int ShowMs = 10000, FadeMs = 1000;
+        public static int FadeStep(App a)
+        {
+            if ((N.GetAsyncKeyState(0x12) & 0x8000) != 0) return 10;
+            int age = Environment.TickCount - a.ChatTr.LastAt;
+            if (age < ShowMs) return 10;
+            return Math.Max(0, Math.Min(10, (ShowMs + FadeMs - age) * 10 / FadeMs));
+        }
+        protected override byte WinAlpha { get { return (Editing || app.Previewing) ? (byte)255 : (byte)(255 * FadeStep(app) / 10); } }   // 밑의 게임 채팅을 가려야 해서 전체 불투명도는 안 받음
+        public override bool HasContent { get { return app.Cfg.ChatTranslate && (Editing || app.Previewing || app.FlightOn && !app.ChatCombatTab && FadeStep(app) > 0); } }   // 게임 채팅창에서 [전투] 탭을 고르면 숨김
+
+        static List<string> Wrap(Graphics g, Font f, string t, float maxW)
+        {
+            List<string> outl = new List<string>();
+            StringFormat sf = StringFormat.GenericTypographic;
+            foreach (string para in t.Replace("\r", "").Split('\n'))
+            {
+                string cur = "";
+                int i = 0;
+                while (i < para.Length)
+                {
+                    // 다음 낱말 (빈칸까지). 빈칸 없는 말(중국어·일본어: 한자·가나)은 글자 하나씩, 한글은 낱말 단위
+                    int j = i;
+                    if (char.IsWhiteSpace(para[i])) j = i + 1;
+                    else { while (j < para.Length && !char.IsWhiteSpace(para[j]) && !(para[j] >= 0x2E80 && para[j] < 0xA000)) j++; if (j == i) j = i + 1; }
+                    string word = para.Substring(i, j - i);
+                    string tryS = cur + word;
+                    if (g.MeasureString(tryS, f, PointF.Empty, sf).Width <= maxW || cur.Length == 0 && g.MeasureString(word, f, PointF.Empty, sf).Width <= maxW)
+                    { cur = tryS; i = j; continue; }
+                    if (cur.Trim().Length > 0) { outl.Add(cur.TrimEnd()); cur = ""; if (char.IsWhiteSpace(para[i])) i = j; continue; }
+                    // 낱말 하나가 칸보다 김: 글자 단위로 자름
+                    int k = 1; while (k < word.Length && g.MeasureString(word.Substring(0, k + 1), f, PointF.Empty, sf).Width <= maxW) k++;
+                    outl.Add(word.Substring(0, k)); i += k;
+                }
+                if (cur.Trim().Length > 0) outl.Add(cur.TrimEnd());
+            }
+            if (outl.Count == 0) outl.Add("");
+            return outl;
+        }
+
+        protected override void Draw(Painter p, Graphics g, HudData d)
+        {
+            float k = K;
+            g.ScaleTransform(1 / k, 1 / k);
+            using (SolidBrush bg = new SolidBrush(Color.FromArgb(235, 28, 32, 38))) g.FillRectangle(bg, 0, 0, W, H);
+            List<ChatLine> L = app.ChatTr.Live();
+            if (L.Count == 0 && (Editing || app.Previewing))
+            {
+                ChatLine a = new ChatLine(); a.Who = "Pilot_A"; a.Text = "북쪽으로 가자, 적 두 대"; a.Mode = "아군"; a.Sec = 54;
+                ChatLine b = new ChatLine(); b.Who = "Enemy_B"; b.Text = "좋은 게임이었어요"; b.Mode = "전체"; b.Enemy = true; b.Sec = 57;
+                L.Add(a); L.Add(b);
+            }
+            int scroll = Math.Max(0, Math.Min(app.ChatScroll, Math.Max(0, L.Count - 1)));
+            if (L.Count == 0)
+            {
+                using (Painter q = new Painter(g, Color.FromArgb(150, 170, 175, 185))) q.Text(Lang.T("채팅 번역 대기 중 · Alt + 휠 = 지난 채팅"), 14, 10, H - Lh / 2 - 4, StringAlignment.Near);
+                return;
+            }
+            float maxW = W - 20, y = H - 5;
+            if (scroll > 0)
+            {
+                using (Painter q = new Painter(g, Color.FromArgb(230, 255, 210, 90))) q.Text(Lang.T("▼ 새 채팅 ") + scroll + Lang.T("개 더 (Alt + 휠 아래로)"), 14, W - 10, y - Lh / 2, StringAlignment.Far);
+                y -= Lh;
+            }
+            g.SetClip(new RectangleF(0, 0, W, H));
+            using (Font f = new Font(Painter.Fam, Fs * Painter.TextMul, (FontStyle)Painter.Style, GraphicsUnit.Pixel))
+                for (int idx = L.Count - 1 - scroll; idx >= 0; idx--)
+                {
+                    ChatLine c = L[idx];
+                    string mode = c.Mode ?? "";
+                    string time = c.Sec >= 0 ? (c.Sec / 60) + ":" + (c.Sec % 60).ToString("00") + " " : "";
+                    string tag = c.Radio ? Lang.T("[무전] ") : mode.Length > 0 ? "[" + mode + "] " : "";
+                    string full = time + tag + (string.IsNullOrEmpty(c.Who) ? "" : c.Who + ": ") + c.Text;
+                    List<string> ls = Wrap(g, f, full, maxW);
+                    float lh = Lh * Painter.TextMul;
+                    if (ls.Count * lh > H - 10)   // 한 채팅이 칸보다 길면 들어가는 줄까지만, 끝에 …
+                    {
+                        int mx = Math.Max(1, (int)((H - 10) / lh));
+                        ls = ls.GetRange(0, mx); ls[mx - 1] = ls[mx - 1].Length > 2 ? ls[mx - 1].Substring(0, ls[mx - 1].Length - 2) + "…" : ls[mx - 1];
+                    }
+                    float bh = ls.Count * lh;
+                    if (y - bh < 4) break;   // 칸 위로 넘치는 오래된 채팅은 통째로 안 그림
+                    y -= bh;
+                    // 색: 적 = 빨강, 아군·분대 채팅 = 초록, 전체 채팅 = 파랑 (게임 채팅창과 같은 느낌). 번역 안 한(원래 한글) 채팅은 조금 흐리게
+                    bool team = mode.IndexOf("아군") >= 0 || mode.IndexOf("분대") >= 0 || mode.IndexOf("Team", StringComparison.OrdinalIgnoreCase) >= 0 || mode.IndexOf("Squad", StringComparison.OrdinalIgnoreCase) >= 0;
+                    // 사용자 요청 2026-12-16: 채팅 글은 흰색, 앞부분(시간·[전체]/[아군]·이름)만 원래 색, 라디오 명령은 글이 파랑
+                    Color col = c.Enemy ? Color.FromArgb(255, 125, 110) : team ? Color.FromArgb(125, 230, 125) : Color.FromArgb(130, 200, 255);
+                    Color txt = c.Radio ? Color.FromArgb(95, 160, 255) : Color.FromArgb(245, 245, 245);
+                    int headLen = full.Length - c.Text.Length;   // 시간 + 머리말 + "이름: "
+                    int pos = 0;
+                    using (Painter qt = new Painter(g, txt))
+                    using (Painter qh = new Painter(g, col))
+                        for (int n = 0; n < ls.Count; n++)
+                        {
+                            float ly = y + lh * (n + 0.5f);
+                            string ln = ls[n];
+                            int s = full.IndexOf(ln.TrimEnd('…'), pos, StringComparison.Ordinal); if (s < 0) s = pos;
+                            pos = s + ln.Length;
+                            qt.Text(ln, Fs, 10, ly, StringAlignment.Near);
+                            // 이름 부분은 같은 자리에 원래 색으로 덧그림 (글자 배치가 같아서 정확히 겹침)
+                            if (headLen > s) qh.Text(ln.Substring(0, Math.Min(ln.Length, headLen - s)), Fs, 10, ly, StringAlignment.Near);
+                        }
+                }
+            g.ResetClip();
+        }
+    }
+
+    // ---------------- 내 채팅 영어로 (2026-12-16) ----------------
+    // 단축키 → 게임 채팅창 바로 위에 입력칸. 한글로 쓰고 Enter → 영어로 번역해 클립보드에 복사 → 게임 채팅에서 Ctrl+V 로 붙여 넣어 보냄.
+    // 게임에 글자를 직접 넣지는 않음(사용자 선택: 복사만). Esc = 닫기. 번역에는 쓴 글만 보냄
+    class MyChatForm : Form
+    {
+        [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+        [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, IntPtr pid);
+        [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+        [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool attach);
+        [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
+        int openedAt;
+        public static void Note(string s) { try { File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "WT_HUD.log"), DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " [내 채팅] " + s + "\r\n", new UTF8Encoding(false)); } catch { } }
+        readonly TextBox box = new TextBox();
+        readonly Label info = new Label();
+        volatile bool busy;
+        int doneAt;
+        readonly System.Windows.Forms.Timer closeT = new System.Windows.Forms.Timer();
+
+        public MyChatForm()
+        {
+            FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual; TopMost = true;
+            Text = Lang.T("WT HUD - 내 채팅 영어로"); BackColor = Color.FromArgb(28, 32, 38); KeyPreview = true;
+            box.BorderStyle = BorderStyle.FixedSingle; box.BackColor = Color.FromArgb(18, 21, 26); box.ForeColor = Color.White;
+            box.Font = new Font("Malgun Gothic", 13f); box.ImeMode = ImeMode.Hangul;
+            info.ForeColor = Color.FromArgb(170, 180, 190); info.Font = new Font("Malgun Gothic", 10.5f); info.AutoEllipsis = true;
+            Controls.Add(box); Controls.Add(info);
+            closeT.Interval = 100; closeT.Tick += delegate { if (doneAt != 0 && Environment.TickCount - doneAt > 2500) CloseBack(); };
+            KeyDown += OnKey;
+            // 다른 창(게임)을 누르면 닫음. 단, 막 연 직후(게임이 잠깐 포커스를 되찾는 경우)나 글을 쓰는 중이면 안 닫음
+            Deactivate += delegate { if (!busy && Environment.TickCount - openedAt > 800 && box.Text.Trim().Length == 0) Hide(); };
+        }
+
+        public void Open()
+        {
+            // 게임 채팅창(2560x1440 에서 x 14~662, y 1188) 바로 위
+            Rectangle r = App.MapRef(14, 1100, 648, 84);
+            Bounds = r;
+            int pad = Math.Max(6, r.Height / 12);
+            box.SetBounds(pad, pad, r.Width - pad * 2, r.Height / 2 - pad);
+            info.SetBounds(pad, r.Height / 2 + 2, r.Width - pad * 2, r.Height / 2 - pad);
+            info.ForeColor = Color.FromArgb(170, 180, 190);
+            info.Text = Lang.T("한글로 쓰고 Enter → 영어로 바꿔 복사 · 게임 채팅에서 Ctrl+V · Esc = 닫기");
+            box.Text = ""; doneAt = 0; busy = false;
+            openedAt = Environment.TickCount;
+            Show(); BringToFront();
+            // 게임이 앞에 있으면 그냥은 포커스를 못 가져올 수 있음 → 게임 창 입력 스레드에 잠깐 붙어서 가져옴
+            IntPtr fg = GetForegroundWindow();
+            uint ft = fg == IntPtr.Zero ? 0 : GetWindowThreadProcessId(fg, IntPtr.Zero), me = GetCurrentThreadId();
+            bool att = ft != 0 && ft != me && AttachThreadInput(me, ft, true);
+            BringWindowToTop(Handle); bool sf = SetForegroundWindow(Handle); Activate();
+            if (att) AttachThreadInput(me, ft, false);
+            box.Focus();
+            Note("열기 " + Bounds + " 앞창=" + (GetForegroundWindow() == Handle ? "입력칸" : "다른 창") + " sf=" + sf + " att=" + att);
+            closeT.Start();
+        }
+
+        void OnKey(object s, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Escape) { e.SuppressKeyPress = true; CloseBack(); return; }
+            if (e.KeyCode != Keys.Enter) return;
+            e.SuppressKeyPress = true;
+            if (busy) return;
+            string t = box.Text.Trim();
+            if (t.Length == 0) { CloseBack(); return; }
+            busy = true; info.ForeColor = Color.FromArgb(255, 210, 90); info.Text = Lang.T("번역 중…");
+            Thread th = new Thread(delegate ()
+            {
+                string en = ChatTranslator.TranslateTo(t, "en");
+                try { BeginInvoke((Action)delegate { Done(t, en); }); } catch { }
+            });
+            th.IsBackground = true; th.Start();
+        }
+
+        void Done(string src, string en)
+        {
+            busy = false;
+            if (string.IsNullOrEmpty(en)) { info.ForeColor = Color.FromArgb(255, 125, 110); info.Text = Lang.T("번역 실패 (인터넷 확인) · Enter = 다시"); return; }
+            try { Clipboard.SetText(en); } catch (Exception ex) { Program.Log(ex); info.ForeColor = Color.FromArgb(255, 125, 110); info.Text = Lang.T("복사 실패: ") + en; return; }
+            box.Text = en; box.SelectAll();
+            info.ForeColor = Color.FromArgb(125, 230, 125); info.Text = Lang.T("복사됨 ✓  게임 채팅창을 열고 Ctrl+V");
+            doneAt = Environment.TickCount;
+        }
+
+        void CloseBack()
+        {
+            closeT.Stop(); doneAt = 0; Hide();
+            try { foreach (Process p in Process.GetProcessesByName("aces")) { if (p.MainWindowHandle != IntPtr.Zero) SetForegroundWindow(p.MainWindowHandle); p.Dispose(); } } catch { }
+        }
+        protected override CreateParams CreateParams { get { CreateParams cp = base.CreateParams; cp.ExStyle |= 0x80; return cp; } }   // 툴창 (Alt+Tab 에 안 나옴)
+    }
+
     class ItemCfg
     {
         public int X = int.MinValue, Y = int.MinValue;
@@ -3419,6 +4375,10 @@ namespace WtHud
         public Color Color = Color.FromArgb(60, 255, 110);
         public float Scale = 1f;
         public Keys Hotkey = Keys.F8;
+        public bool ChatTranslate = false;   // 채팅 자동 번역 (기타 탭)
+        // 지상전 탭: 미니맵에서 사라진 적 남기기
+        public string Language = "ko"; public bool GroundKeep = true, GroundAir = true; public int GroundSec = 30, GroundAlpha = 0; public string GroundRect = "";
+        public Keys MyChatKey = Keys.F9;     // 내 채팅 영어로: 입력칸 여는 키 (None = 끔)
         public bool HideWhenNotFocused = true, ShowWindowOnStart = true;   // 켜 두어도 옆 모니터를 보느라 게임이 안 가려졌으면 계속 보임 (GameUncovered). 화면 읽기는 게임이 앞에 있을 때만
         public int Backdrop = 80; // 항목 뒤 배경 진하기 (0 = 없음)
         public int Opacity = 100; // HUD 전체 불투명도 % (100 = 그대로, 낮을수록 투명)
@@ -3445,12 +4405,14 @@ namespace WtHud
         public bool MapEnemies = false;                   // 미니맵(게임 지도 정보)의 적기 표시 (거리 포함)
         public bool RadarTrack = true;                    // TWS 레이더 화면을 읽어 표적 추적
         public bool HideOnMap = true;
+        public bool MapCells = true;   // M 큰 지도에 적기가 있던 칸 빨갛게
+        public bool SkipAi = true;     // 깜빡이는 적(AI) 빼기
         public int LayoutW, LayoutH;   // 항목 위치를 저장할 때의 화면 크기 (0 = 예전 설정 → 2560x1440 으로 봄)
         public bool EditGrid = true, GridSnap = true;   // 편집 모드: 격자 보기 / 끌 때 격자에 붙이기
         public int ResMode;            // HUD 크기 맞춤: 0 = 자동(화면 높이에 비례), 1 = 끔(1440p 크기 그대로), 2 = 직접 배율
         public float ResScale = 1f;    // ResMode 2 일 때 배율
         public int GridPx = 40;                          // 격자 칸 (px)
-        public bool DebugLog = true;                      // 점검용 기록 (hud_debug.log)                     // M(지도)·Tab(점수판) 동안 HUD 숨기기
+        public bool DebugLog = false;                     // 점검용 기록 (hud_debug.log). 처음엔 꺼짐, ini debug_log=1 이면 남김                     // M(지도)·Tab(점수판) 동안 HUD 숨기기
         public double GOnset = 6.0;     // 이 G 넘으면 블랙아웃 게이지가 쌓임
         public double GFullSec = 5.0;   // (시작 G + 3G) 로 계속 당기면 0→100% 걸리는 초
         public double GRecover = 15;    // G 를 풀면 1초에 빠지는 %
@@ -3464,6 +4426,7 @@ namespace WtHud
         public double NearKm = 5, FarKm = 15, RingMaxKm = 40;
         public double OvsWarnKmh = 170, OvsCritKmh = 100;   // 과속 경고: 부서지는 속도보다 이만큼 낮을 때부터 빨강 / 빠른 깜빡임
         public double NotchKm = 40;   // 이 거리 안에 적이 있을 때만 노치 표시
+        public int RollSign = -1;     // aviahorizon_roll 부호 (Su-30MK2 시험 비행에서 -1로 배움, 선회로 다시 배우면 저장)
         public float CamFov = 80;     // 게임 화면 가로 시야각(도). 노치 [ ] 를 하늘 속 자리에 찍을 때 씀
         public float TwsZoom = 3;     // TWS 확대 배율
         public bool FreeLookFollow = true; public float FreeLookSens = 9;   // 자유시점 따라가기, 감도(마우스 100칸당 도)
@@ -3510,6 +4473,7 @@ namespace WtHud
         }
 
         public bool HasItem(string k) { ItemCfg c; return items.TryGetValue(k, out c) && c.X != int.MinValue; }
+        public bool KnowsItem(string k) { return items.ContainsKey(k.ToLowerInvariant()); }
 
         public ItemCfg Item(string k)
         {
@@ -3557,6 +4521,14 @@ namespace WtHud
                     else if (k == "airbrake_key") { Keys bk; if (Enum.TryParse(v, true, out bk)) s.AirbrakeKey = bk; }
                     else if (k == "hotkey") { if (Enum.TryParse(v, true, out key)) s.Hotkey = key; }
                     else if (k == "hide_when_not_focused") s.HideWhenNotFocused = v != "0";
+                    else if (k == "chat_translate") s.ChatTranslate = v != "0";
+                    else if (k == "language") s.Language = v == "en" ? "en" : "ko";
+                    else if (k == "ground_keep") s.GroundKeep = v != "0";
+                    else if (k == "ground_air") s.GroundAir = v != "0";
+                    else if (k == "ground_sec") { int gsv; if (int.TryParse(v, out gsv)) s.GroundSec = Math.Max(5, Math.Min(120, gsv)); }
+                    else if (k == "ground_alpha") { int gav; if (int.TryParse(v, out gav)) s.GroundAlpha = Math.Max(0, Math.Min(2, gav)); }
+                    else if (k == "ground_rect") s.GroundRect = v;
+            else if (k == "mychat_key") { Keys mk; if (Enum.TryParse(v, true, out mk)) s.MyChatKey = mk; }
                     else if (k == "show_window") s.ShowWindowOnStart = v != "0";
                     else if (k == "back_color") { Color bc; if (TryColor(v, out bc)) s.BackColor = bc; }
                     else if (k == "font") { if (v.Length > 0) s.FontName = v; }
@@ -3572,6 +4544,8 @@ namespace WtHud
                     else if (k == "map_enemies") s.MapEnemies = v != "0";
                     else if (k == "radar_track") s.RadarTrack = v != "0";
                     else if (k == "hide_on_map") s.HideOnMap = v != "0";
+                    else if (k == "map_cells") s.MapCells = v != "0";
+                    else if (k == "skip_ai") s.SkipAi = v != "0";
                     else if (k == "debug_log") s.DebugLog = v != "0";
                     else if (k == "g_onset") { double x; if (double.TryParse(v, NumberStyles.Float, Inv, out x) && x > 1) s.GOnset = x; }
                 else if (k == "g_full_s") { double x; if (double.TryParse(v, NumberStyles.Float, Inv, out x) && x > 0.2) s.GFullSec = x; }
@@ -3621,7 +4595,8 @@ namespace WtHud
             else if (k == "free_look_follow") s.FreeLookFollow = v != "0";
             else if (k == "free_look_sens") { float x; if (float.TryParse(v, NumberStyles.Float, Inv, out x) && x > 0 && x <= 100) s.FreeLookSens = x; }
                     else if (k == "tws_zoom") { float x; if (float.TryParse(v, NumberStyles.Float, Inv, out x) && x >= 1 && x <= 10) s.TwsZoom = x; }
-                    else if (k == "cam_fov") { float x; if (float.TryParse(v, NumberStyles.Float, Inv, out x) && x > 20 && x < 150) s.CamFov = x; }
+                    else if (k == "roll_sign") s.RollSign = v.Trim() == "1" ? 1 : -1;
+            else if (k == "cam_fov") { float x; if (float.TryParse(v, NumberStyles.Float, Inv, out x) && x > 20 && x < 150) s.CamFov = x; }
                     else if (k == "ring_max_km") { double x; if (double.TryParse(v, NumberStyles.Float, Inv, out x)) s.RingMaxKm = x; }
                     else if (k == "outline") { float ol; if (float.TryParse(v, NumberStyles.Float, Inv, out ol)) s.Outline = Math.Max(0f, Math.Min(3f, ol)); }
                     else if (k == "opacity") { int op; if (int.TryParse(v, out op)) s.Opacity = Math.Max(20, Math.Min(100, op)); }
@@ -3712,6 +4687,8 @@ namespace WtHud
                 sb.AppendLine("map_enemies=" + (MapEnemies ? "1" : "0"));
                 sb.AppendLine("radar_track=" + (RadarTrack ? "1" : "0"));
                 sb.AppendLine("hide_on_map=" + (HideOnMap ? "1" : "0"));
+                sb.AppendLine("map_cells=" + (MapCells ? "1" : "0"));
+                sb.AppendLine("skip_ai=" + (SkipAi ? "1" : "0"));
                 sb.AppendLine("debug_log=" + (DebugLog ? "1" : "0"));
                 sb.AppendLine("g_onset=" + GOnset.ToString(Inv));
             sb.AppendLine("g_full_s=" + GFullSec.ToString(Inv));
@@ -3725,6 +4702,7 @@ namespace WtHud
                 sb.AppendLine("ring_max_km=" + RingMaxKm.ToString(Inv));
                 sb.AppendLine("notch_km=" + NotchKm.ToString(Inv));
                 sb.AppendLine("cam_fov=" + CamFov.ToString(Inv));
+            sb.AppendLine("roll_sign=" + RollSign);
                 sb.AppendLine("tws_zoom=" + TwsZoom.ToString(Inv));
                 sb.AppendLine("ring_radar_marks=" + (RingRadarMarks ? 1 : 0));
                 sb.AppendLine("ring_foe_bases=" + (RingFoeBases ? 1 : 0));
@@ -3758,6 +4736,14 @@ namespace WtHud
                 sb.AppendLine("airbrake_key=" + AirbrakeKey);
                 sb.AppendLine("state_alerts=" + (StateAlertsDone ? 1 : 0));
                 sb.AppendLine("hide_when_not_focused=" + (HideWhenNotFocused ? "1" : "0"));
+            sb.AppendLine("chat_translate=" + (ChatTranslate ? "1" : "0"));
+            sb.AppendLine("language=" + Language);
+            sb.AppendLine("ground_keep=" + (GroundKeep ? "1" : "0"));
+            sb.AppendLine("ground_air=" + (GroundAir ? "1" : "0"));
+            sb.AppendLine("ground_sec=" + GroundSec);
+            sb.AppendLine("ground_alpha=" + GroundAlpha);
+            sb.AppendLine("ground_rect=" + GroundRect);
+            sb.AppendLine("mychat_key=" + MyChatKey);
                 foreach (KeyValuePair<string, ItemCfg> kv in items)
                 {
                     ItemCfg c = kv.Value;
@@ -3796,6 +4782,8 @@ namespace WtHud
         readonly Action cb;
         public HotkeyWindow(Action cb) { this.cb = cb; CreateHandle(new CreateParams()); }
         public bool Register(Keys k) { return N.RegisterHotKey(Handle, 1, 0x4000, (uint)k); }
+        [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr h, int id);
+        public void Unregister() { UnregisterHotKey(Handle, 1); }
         protected override void WndProc(ref Message m)
         {
             if (m.Msg == 0x0312) { cb(); return; }
@@ -3809,7 +4797,7 @@ namespace WtHud
         public GridOverlay()
         {
             FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual;
-            TopMost = true; Text = "WT HUD - 격자"; Bounds = Screen.PrimaryScreen.Bounds;
+            TopMost = true; Text = Lang.T("WT HUD - 격자"); Bounds = Screen.PrimaryScreen.Bounds;
         }
         protected override bool ShowWithoutActivation { get { return true; } }
         protected override CreateParams CreateParams
@@ -3864,9 +4852,806 @@ namespace WtHud
         }
     }
 
-    // ---------------- 프로그램 본체 ----------------
+    // ---------------- M 큰 지도: 적이 있던 칸 빨갛게 ----------------
+    // 게임 지도는 확대·이동이 되고 시험 비행·전투마다 보이는 범위가 달라서, 화면을 찍어 맞춤:
+    //  1) 무늬가 촘촘한 네모 = 지도 칸  2) 지도 위 빨강·파랑 표시 덩어리  3) 8111 지도 물체 위치(0~1)를 화면 = off + S·p 로 옮겼을 때
+    //     표시 덩어리와 가장 많이 겹치는 S·off 를 고름 (2026-12-14 시험 비행 캡처: 물체 16개 중 14개 맞음)
+    static class MapMatch
+    {
+        public static bool Find(Bitmap bmp, List<double[]> objs, out Rectangle reg, out float S, out float ox, out float oy, out int score)
+        {
+            reg = Rectangle.Empty; S = ox = oy = 0; score = 0;
+            int W = bmp.Width, H = bmp.Height;
+            BitmapData bd = bmp.LockBits(new Rectangle(0, 0, W, H), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            byte[] px = new byte[bd.Stride * H];
+            Marshal.Copy(bd.Scan0, px, 0, px.Length);
+            int stride = bd.Stride;
+            bmp.UnlockBits(bd);
+            reg = Region(px, stride, W, H);
+            if (reg.Width < 200 || reg.Height < 200 || Math.Abs(reg.Width - reg.Height) > reg.Width / 5) return false;
+            List<PointF> blobs = Blobs(px, stride, reg);
+            // 겹친 물체는 하나로
+            List<PointF> ob = new List<PointF>();
+            foreach (double[] o in objs)
+            {
+                bool dup = false; foreach (PointF q in ob) if (Math.Abs(q.X - o[0]) < 0.003 && Math.Abs(q.Y - o[1]) < 0.003) { dup = true; break; }
+                if (!dup) ob.Add(new PointF((float)o[0], (float)o[1]));
+            }
+            if (blobs.Count < 3 || ob.Count < 3) return false;
+            for (double s = reg.Width; s <= reg.Width * 12; s *= 1.01)
+            {
+                Dictionary<long, int> votes = new Dictionary<long, int>();
+                foreach (PointF o in ob)
+                {
+                    float sx = (float)(o.X * s), sy = (float)(o.Y * s);
+                    foreach (PointF q in blobs)
+                    {
+                        int bx = (int)Math.Floor((q.X - sx) / 6), by = (int)Math.Floor((q.Y - sy) / 6);
+                        for (int dx = 0; dx <= 1; dx++) for (int dy = 0; dy <= 1; dy++)
+                            {
+                                long key = ((long)(bx + dx) << 32) ^ (uint)(by + dy);
+                                int c; votes.TryGetValue(key, out c); votes[key] = c + 1;
+                            }
+                    }
+                }
+                foreach (KeyValuePair<long, int> kv in votes)
+                    if (kv.Value > score) { score = kv.Value; S = (float)s; ox = (int)(kv.Key >> 32) * 6; oy = (int)(kv.Key & 0xffffffff) * 6; }
+            }
+            // 다듬기: 맞은 짝(6 px 안)의 평균 차이만큼 옮김
+            double ex = 0, ey = 0; int n = 0;
+            foreach (PointF o in ob)
+            {
+                float sx = ox + S * o.X, sy = oy + S * o.Y;
+                foreach (PointF q in blobs) if (Math.Abs(q.X - sx) <= 9 && Math.Abs(q.Y - sy) <= 9) { ex += q.X - sx; ey += q.Y - sy; n++; break; }
+            }
+            if (n > 0) { ox += (float)(ex / n); oy += (float)(ey / n); }
+            return score >= Math.Max(4, Math.Min(ob.Count, blobs.Count) / 3);
+        }
+
+        static int L(byte[] px, int stride, int x, int y) { int i = y * stride + x * 4; return (px[i] + px[i + 1] + px[i + 2]) / 3; }
+
+        // 지도 네모: 무늬(밝기 차이)가 촘촘한 열이 길게 이어진 곳 → 그 열들 안에서 행도 같은 방법
+        static Rectangle Region(byte[] px, int stride, int W, int H)
+        {
+            int s = 4, w = W / s, h = H / s;
+            bool[,] tex = new bool[w, h];
+            for (int y = 0; y < h - 1; y++) for (int x = 0; x < w - 1; x++)
+                {
+                    int l0 = L(px, stride, x * s, y * s), l1 = L(px, stride, x * s + s, y * s), l2 = L(px, stride, x * s, y * s + s);
+                    tex[x, y] = Math.Abs(l0 - l1) + Math.Abs(l0 - l2) > 10 && l0 > 60;
+                }
+            int[] cd = new int[w];
+            for (int x = 0; x < w; x++) for (int y = h / 4; y < h * 3 / 4; y++) if (tex[x, y]) cd[x]++;
+            int x0, x1; Run(cd, h / 2 * 0.45, out x0, out x1);
+            int[] rd = new int[h];
+            for (int y = 0; y < h; y++) for (int x = x0; x <= x1; x++) if (tex[x, y]) rd[y]++;
+            int y0, y1; Run(rd, (x1 - x0 + 1) * 0.45, out y0, out y1);
+            return Rectangle.FromLTRB(x0 * s, y0 * s, Math.Min(W, (x1 + 1) * s), Math.Min(H, (y1 + 1) * s));
+        }
+        static void Run(int[] v, double th, out int a0, out int a1)
+        {
+            a0 = a1 = 0; int best = 0;
+            for (int i = 0; i < v.Length; )
+            {
+                if (v[i] < th) { i++; continue; }
+                int j = i, gap = 0;
+                while (j + 1 < v.Length && (v[j + 1] >= th || (gap < 3 && j + 2 < v.Length && v[j + 2] >= th))) { if (v[j + 1] < th) gap++; j++; }
+                if (j - i > best) { best = j - i; a0 = i; a1 = j; }
+                i = j + 1;
+            }
+        }
+
+        // 지도 위 빨강·파랑 표시 덩어리의 가운데 (내가 칠한 반투명 빨강은 초록이 70보다 밝아서 안 잡힘)
+        static List<PointF> Blobs(byte[] px, int stride, Rectangle reg)
+        {
+            int W = reg.Width, H = reg.Height;
+            bool[,] m = new bool[W, H];
+            for (int y = 0; y < H; y++) for (int x = 0; x < W; x++)
+                {
+                    int i = (reg.Y + y) * stride + (reg.X + x) * 4;
+                    int B = px[i], G = px[i + 1], R = px[i + 2];
+                    m[x, y] = (R > 170 && G < 70 && B < 70) || (B > 170 && R < 90 && G < 140 && B > G + 60);
+                }
+            List<PointF> res = new List<PointF>();
+            int[] st = new int[W * H];
+            for (int y = 0; y < H; y++) for (int x = 0; x < W; x++)
+                {
+                    if (!m[x, y]) continue;
+                    int n = 0, sp = 0; double sx = 0, sy = 0; st[sp++] = y * W + x; m[x, y] = false;
+                    while (sp > 0)
+                    {
+                        int k = st[--sp], cx = k % W, cy = k / W; n++; sx += cx; sy += cy;
+                        for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++)
+                            {
+                                int nx = cx + dx, ny = cy + dy;
+                                if (nx < 0 || ny < 0 || nx >= W || ny >= H || !m[nx, ny]) continue;
+                                m[nx, ny] = false; st[sp++] = ny * W + nx;
+                            }
+                    }
+                    if (n >= 12 && n <= 4000) res.Add(new PointF((float)(reg.X + sx / n), (float)(reg.Y + sy / n)));
+                }
+            return res;
+        }
+    }
+
+    // 큰 지도 위에 겹치는 창 (클릭 통과). 칸 = {열, 행, 마지막으로 본 시각}
+    class MapCellOverlay : Form
+    {
+        public MapCellOverlay()
+        {
+            FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual;
+            TopMost = true; Text = Lang.T("WT HUD - 지도 칸");
+        }
+        protected override bool ShowWithoutActivation { get { return true; } }
+        protected override CreateParams CreateParams
+        {
+            get { CreateParams cp = base.CreateParams; cp.ExStyle |= 0x80000 | 0x20 | 0x80 | 0x08000000 | 0x8; return cp; }   // 레이어드 · 클릭 통과 · 툴창 · 포커스 안 뺏음 · 맨 위
+        }
+        public void Draw(Rectangle reg, float S, float ox, float oy, double[] grid, Dictionary<long, int> cells, int now)
+        {
+            Bounds = reg;
+            int W = Math.Max(1, reg.Width), H = Math.Max(1, reg.Height);
+            using (Bitmap bmp = new Bitmap(W, H, PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(bmp))
+                {
+                    g.Clear(Color.Transparent);
+                    float cw = (float)(grid[2] * S), ch = (float)(grid[3] * S);
+                    foreach (KeyValuePair<long, int> kv in cells)
+                    {
+                        int col = (int)(kv.Key >> 32), row = (int)(kv.Key & 0xffffffff);
+                        float x = ox + (float)((grid[0] + col * grid[2]) * S) - reg.X, y = oy + (float)((grid[1] + row * grid[3]) * S) - reg.Y;
+                        if (x + cw < 0 || y + ch < 0 || x > W || y > H) continue;
+                        double age = (now - kv.Value) / 1000.0;
+                        // 지금 있음 = 진하게, 사라진 뒤 30초 동안 은은하게 (점점 옅어짐), 그 뒤엔 안 그림
+                        if (age > 33) continue;
+                        int a = age < 3 ? 120 : (int)(70 - (age - 3) / 30 * 45);
+                        using (SolidBrush br = new SolidBrush(Color.FromArgb(a, 255, 40, 40))) g.FillRectangle(br, x, y, cw, ch);
+                        using (Pen pn = new Pen(Color.FromArgb(Math.Min(170, a + 50), 255, 110, 110), 2f)) g.DrawRectangle(pn, x + 1, y + 1, cw - 2, ch - 2);
+                    }
+                }
+                IntPtr scr = N.GetDC(IntPtr.Zero), mem = N.CreateCompatibleDC(scr), hb = IntPtr.Zero, old = IntPtr.Zero;
+                try
+                {
+                    hb = bmp.GetHbitmap(Color.FromArgb(0));
+                    old = N.SelectObject(mem, hb);
+                    N.SIZE sz = new N.SIZE(); sz.cx = W; sz.cy = H;
+                    N.POINT src = new N.POINT(), dst = new N.POINT(); dst.x = reg.X; dst.y = reg.Y;
+                    N.BLENDFUNCTION bf = new N.BLENDFUNCTION();
+                    bf.BlendOp = 0; bf.BlendFlags = 0; bf.SourceConstantAlpha = 255; bf.AlphaFormat = 1;
+                    IntPtr pd = Marshal.AllocHGlobal(8);
+                    try { Marshal.StructureToPtr(dst, pd, false); N.UpdateLayeredWindow(Handle, scr, pd, ref sz, mem, ref src, 0, ref bf, 2); }
+                    finally { Marshal.FreeHGlobal(pd); }
+                }
+                finally
+                {
+                    if (old != IntPtr.Zero) N.SelectObject(mem, old);
+                    if (hb != IntPtr.Zero) N.DeleteObject(hb);
+                    N.DeleteDC(mem);
+                    N.ReleaseDC(IntPtr.Zero, scr);
+                }
+            }
+        }
+    }
+
+
+    // ---------------- 지상전: 미니맵에서 사라진 적 30초 남기기 (2026-12-22 사용자 요청) ----------------
+    // 탱크를 탔을 때만 돌아감. 적 위치는 게임이 주는 지도 정보(8111 map_obj)에서 읽음 = 미니맵에 실제로 보였던 적만.
+    // 미니맵 자리는 사진이 없어 숫자로 정하지 않고, 게임이 주는 지도 그림(map.img)을 화면 오른쪽 아래와 맞춰 자동으로 찾음.
+
+    // 네모 평균을 빨리 구하는 누적합 그림 (밝기). mask = 진한 색 점(아군·적 표시)은 빼고 셈
+    class SumImg
+    {
+        public readonly int W, H; readonly double[] s; readonly int[] n;
+        public SumImg(Bitmap bmp, bool mask)
+        {
+            W = bmp.Width; H = bmp.Height; s = new double[(W + 1) * (H + 1)]; n = new int[(W + 1) * (H + 1)];
+            BitmapData bd = bmp.LockBits(new Rectangle(0, 0, W, H), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            byte[] px = new byte[bd.Stride * H]; int st = bd.Stride;
+            Marshal.Copy(bd.Scan0, px, 0, px.Length); bmp.UnlockBits(bd);
+            for (int y = 0; y < H; y++)
+            {
+                double row = 0; int cnt = 0;
+                for (int x = 0; x < W; x++)
+                {
+                    int i = y * st + x * 3, b = px[i], g = px[i + 1], r = px[i + 2];
+                    int hi = Math.Max(r, Math.Max(g, b)), lo = Math.Min(r, Math.Min(g, b));
+                    if (!mask || !(hi > 140 && hi - lo > 105)) { row += b * 0.114 + g * 0.587 + r * 0.299; cnt++; }
+                    int k = (y + 1) * (W + 1) + x + 1;
+                    s[k] = s[k - W - 1] + row; n[k] = n[k - W - 1] + cnt;
+                }
+            }
+        }
+        public double Mean(double x0, double y0, double x1, double y1)
+        {
+            int a = Clip((int)(x0 + 0.5), 0, W - 1), b = Clip((int)(y0 + 0.5), 0, H - 1);
+            int c = Clip((int)(x1 + 0.5), a + 1, W), d = Clip((int)(y1 + 0.5), b + 1, H), w = W + 1;
+            int m = n[d * w + c] - n[b * w + c] - n[d * w + a] + n[b * w + a];
+            if (m * 3 < (c - a) * (d - b)) return double.NaN;   // 거의 다 표시로 덮인 칸
+            return (s[d * w + c] - s[b * w + c] - s[d * w + a] + s[b * w + a]) / m;
+        }
+        // 네모 안의 진한 색 점(표시) 픽셀 수
+        public int Marks(double x0, double y0, double x1, double y1)
+        {
+            int a = Clip((int)(x0 + 0.5), 0, W - 1), b = Clip((int)(y0 + 0.5), 0, H - 1);
+            int c = Clip((int)(x1 + 0.5), a + 1, W), d = Clip((int)(y1 + 0.5), b + 1, H), w = W + 1;
+            return (c - a) * (d - b) - (n[d * w + c] - n[b * w + c] - n[d * w + a] + n[b * w + a]);
+        }
+        static int Clip(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+    }
+
+    // 미니맵 자리: 화면 네모(X, Y, S) + 그 안에 보이는 지도 범위(U0, V0 부터 Span, 0~1). Span 1 = 지도 전체
+    // Score = 지형 무늬 닮음, Hit = 게임이 알려 준 표시 가운데 화면의 그 자리에 정말 점이 있는 비율 (Seen = 확인한 표시 수)
+    class MiniFit
+    {
+        public double X, Y, S, U0, V0, Span = 1, Score, Hit; public int Seen;
+        public double Total { get { return Score + (Seen >= 3 ? 0.5 * Hit : 0); } }
+        // 믿을 만함: 무늬와 표시가 둘 다 맞거나, 표시가 적으면 무늬가 아주 잘 맞을 때
+        public bool Good { get { return Seen >= 4 ? Score >= 0.3 && Hit >= 0.7 || Score >= 0.45 && Hit >= 0.5 : Score >= 0.55; } }
+    }
+
+    static class MiniMatch
+    {
+        // n×n 칸마다 (칸 평균 - 둘레 평균) = 잔무늬만. 뒤 풍경이 비쳐 전체가 밝거나 어두워도 됨
+        static bool Cells(SumImg im, double x, double y, double w, double h, int n, double[] o)
+        {
+            double cw = w / n, ch = h / n; bool any = false;
+            for (int j = 0; j < n; j++) for (int i = 0; i < n; i++)
+                {
+                    double v = im.Mean(x + i * cw, y + j * ch, x + (i + 1) * cw, y + (j + 1) * ch);
+                    double q = im.Mean(x + Math.Max(0, i - 2) * cw, y + Math.Max(0, j - 2) * ch, x + Math.Min(n, i + 3) * cw, y + Math.Min(n, j + 3) * ch);
+                    double r = v - q; if (double.IsNaN(r)) r = 0; else any = true;
+                    o[j * n + i] = r > 25 ? 25 : r < -25 ? -25 : r;
+                }
+            return any;
+        }
+        static double[] Tmpl(SumImg map, double u0, double v0, double span, int n)
+        {
+            double[] t = new double[n * n]; Cells(map, u0 * map.W, v0 * map.H, span * map.W, span * map.H, n, t);
+            double q = 0; foreach (double v in t) q += v * v;
+            q = Math.Sqrt(q); if (q < 1e-3) return null;
+            for (int k = 0; k < t.Length; k++) t[k] /= q;
+            return t;
+        }
+        // 닮은 정도 -1~1
+        static double Ncc(double[] t, int n, SumImg im, double x, double y, double s, double[] buf)
+        {
+            Cells(im, x, y, s, s, n, buf);
+            double a = 0, c = 0; for (int k = 0; k < t.Length; k++) { a += buf[k] * t[k]; c += buf[k] * buf[k]; }
+            return c < 50 ? 0 : a / Math.Sqrt(c);
+        }
+        const int NF = 36, NC = 22;
+        static void View(double z, double pu, double pv, out double u0, out double v0, out double span)
+        {
+            span = 1 / z; u0 = v0 = 0;
+            if (double.IsNaN(pu)) return;
+            u0 = Math.Max(0, Math.Min(1 - span, pu - span / 2)); v0 = Math.Max(0, Math.Min(1 - span, pv - span / 2));
+        }
+        // 게임이 알려 준 표시(0~1)가 화면의 그 자리에 정말 있는지
+        static void Check(SumImg im, MiniFit f, double offX, double offY, List<double[]> objs, double k)
+        {
+            int hit = 0, all = 0; double r = 6 * k;
+            foreach (double[] o in objs)
+            {
+                double u = (o[0] - f.U0) / f.Span, v = (o[1] - f.V0) / f.Span; if (u < 0.02 || v < 0.02 || u > 0.98 || v > 0.98) continue;
+                double x = f.X - offX + u * f.S, y = f.Y - offY + v * f.S; all++;
+                if (im.Marks(x - r, y - r, x + r, y + r) >= 14 * k * k) hit++;
+            }
+            f.Seen = all; f.Hit = all > 0 ? hit / (double)all : 0;
+        }
+
+        // 처음 찾기: im = 화면 오른쪽 아래 부분. 미니맵 네모의 오른쪽·아래 여백은 mx·my 안쪽이라고 봄
+        public static MiniFit Find(SumImg map, SumImg im, double pu, double pv, List<double[]> objs, double k, double mx, double my)
+        {
+            MiniFit best = null; double[] bc = new double[NC * NC], bf = new double[NF * NF];
+            double[] zs = double.IsNaN(pu) ? new double[] { 1 } : new double[] { 1, 1.5, 2, 2.6, 3.3, 4.2 };
+            foreach (double z in zs)
+            {
+                double u0, v0, span; View(z, pu, pv, out u0, out v0, out span);
+                double[] t = Tmpl(map, u0, v0, span, NC); if (t == null) continue;
+                List<MiniFit> top = new List<MiniFit>();
+                for (double s = 200 * k; s <= 660 * k; s *= 1.02)
+                {
+                    double step = Math.Max(4, s / 70);
+                    for (double y = Math.Max(0, im.H - my - s); y + s <= im.H + 1; y += step) for (double x = Math.Max(0, im.W - mx - s); x + s <= im.W + 1; x += step)
+                        {
+                            double r = Ncc(t, NC, im, x, y, s, bc);
+                            if (top.Count >= 12 && r <= top[top.Count - 1].Score) continue;
+                            int near = -1; for (int q = 0; q < top.Count; q++) if (Math.Abs(top[q].X - x) < s / 14 && Math.Abs(top[q].Y - y) < s / 14 && Math.Abs(top[q].S - s) < s / 10) { near = q; break; }
+                            if (near >= 0) { if (top[near].Score >= r) continue; top.RemoveAt(near); }
+                            MiniFit f = new MiniFit(); f.X = x; f.Y = y; f.S = s; f.U0 = u0; f.V0 = v0; f.Span = span; f.Score = r;
+                            int at = 0; while (at < top.Count && top[at].Score >= r) at++;
+                            top.Insert(at, f); if (top.Count > 12) top.RemoveAt(12);
+                        }
+                }
+                foreach (MiniFit f in top)
+                {
+                    Refine(map, im, f, pu, pv, z > 1, bf); Check(im, f, 0, 0, objs, k);
+                    if (best == null || f.Total > best.Total) best = f;
+                }
+                if (best != null && best.Good && best.Score >= 0.5) break;
+            }
+            return best;
+        }
+        // 다듬기: 조금씩 옮기고 늘려 가며 가장 닮은 자리로
+        static void Refine(SumImg map, SumImg im, MiniFit f, double pu, double pv, bool zoom, double[] buf)
+        {
+            double[] t = Tmpl(map, f.U0, f.V0, f.Span, NF); if (t == null) { f.Score = 0; return; }
+            f.Score = Ncc(t, NF, im, f.X, f.Y, f.S, buf);
+            for (double d = Math.Max(4, f.S / 60); d >= 0.5; d /= 2)
+            {
+                bool moved = true; int guard = 0;
+                while (moved && guard++ < 40)
+                {
+                    moved = false;
+                    double[][] mv = { new double[] { d, 0, 0 }, new double[] { -d, 0, 0 }, new double[] { 0, d, 0 }, new double[] { 0, -d, 0 }, new double[] { -d / 2, -d / 2, d }, new double[] { d / 2, d / 2, -d }, new double[] { 0, 0, d }, new double[] { 0, 0, -d }, new double[] { -d, -d, d }, new double[] { d, d, -d } };
+                    foreach (double[] m in mv)
+                    {
+                        double x = f.X + m[0], y = f.Y + m[1], s = f.S + m[2];
+                        if (x < -4 || y < -4 || x + s > im.W + 4 || y + s > im.H + 4 || s < 80) continue;
+                        double r = Ncc(t, NF, im, x, y, s, buf);
+                        if (r > f.Score + 1e-6) { f.X = x; f.Y = y; f.S = s; f.Score = r; moved = true; }
+                    }
+                    if (zoom)
+                        foreach (double z in new double[] { 1 + d / f.S * 2, 1 - d / f.S * 2 })
+                        {
+                            double u0, v0, span; View(z / f.Span, pu, pv, out u0, out v0, out span); if (span > 1) continue;
+                            double[] t2 = Tmpl(map, u0, v0, span, NF); if (t2 == null) continue;
+                            double r = Ncc(t2, NF, im, f.X, f.Y, f.S, buf);
+                            if (r > f.Score + 1e-6) { f.U0 = u0; f.V0 = v0; f.Span = span; f.Score = r; t = t2; moved = true; }
+                        }
+                }
+            }
+        }
+        // 네모 자리를 이미 알 때: 지금 보이는 범위(확대)만 찾기
+        public static MiniFit FindView(SumImg map, SumImg im, MiniFit at, double offX, double offY, double pu, double pv, List<double[]> objs, double k)
+        {
+            MiniFit best = null; double[] buf = new double[NF * NF];
+            for (double z = 1; z <= 6; z *= 1.02)
+            {
+                if (z > 1 && double.IsNaN(pu)) break;
+                MiniFit f = new MiniFit(); f.X = at.X; f.Y = at.Y; f.S = at.S; View(z, pu, pv, out f.U0, out f.V0, out f.Span);
+                double[] t = Tmpl(map, f.U0, f.V0, f.Span, NF); if (t == null) continue;
+                f.Score = Ncc(t, NF, im, f.X - offX, f.Y - offY, f.S, buf);
+                if (best == null || f.Score > best.Score) best = f;
+            }
+            if (best != null) Check(im, best, offX, offY, objs, k);
+            return best;
+        }
+    }
+    // 한 번 본 적: 지도 위 실제 위치(m)로 기억. Live = 지금 미니맵에 보임
+    class FoeTrack { public double X, Y, DX, DY; public bool Air, Live, Dead;   // Dead = 미니맵에 해골이 뜸 (파괴됨) → 안 남김
+        public string Icon; public int SeenAt; }
+
+    class GroundMap
+    {
+        const string Base = "http://127.0.0.1:8111/";
+        public volatile bool On, KeepAir = true;
+        public volatile int KeepMs = 30000;
+        public volatile bool Visible;          // 게임이 앞에 있고 큰 지도·메뉴가 안 열려 있음 (App 이 정함)
+        public volatile string Status = Lang.T("탱크를 타면 시작합니다");
+        public volatile bool Refind;
+        public string SavedRect = "";          // "x,y,크기@화면폭x높이": 지난번에 찾은 자리
+        public volatile bool SavedChanged;
+        readonly object lk = new object();
+        readonly List<FoeTrack> tracks = new List<FoeTrack>();
+        List<double[]> objs = new List<double[]>();   // 지금 지도에 있는 차량·비행기 표시 자리 (0~1)
+        MiniFit fit; int fitOkAt = -100000, fitSeq;
+        double fullX, fullY, fullW, fullH;   // 지도 그림 전체 (m)
+        double minX, maxY, mapW = double.NaN, mapH, pu = double.NaN, pv = double.NaN;
+        string mapKeyNow = "";
+        SumImg map;
+
+        public void Start()
+        {
+            Thread a = new Thread(Loop); a.IsBackground = true; a.Name = "ground"; a.Start();
+            Thread b = new Thread(FitLoop); b.IsBackground = true; b.Name = "groundfit"; b.Priority = ThreadPriority.BelowNormal; b.Start();
+        }
+        public static void Note(string s) { try { File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "WT_HUD.log"), DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " [지상전] " + s + "\r\n", new UTF8Encoding(false)); } catch { } }
+
+        class Wc3 : WebClient
+        {
+            protected override WebRequest GetWebRequest(Uri a) { WebRequest r = base.GetWebRequest(a); r.Timeout = 1500; HttpWebRequest h = r as HttpWebRequest; if (h != null) h.ReadWriteTimeout = 1500; return r; }
+        }
+        static double Nd(Dictionary<string, object> m, string k) { object o; return m.TryGetValue(k, out o) && o is double ? (double)o : double.NaN; }
+        static double At(object o, int i) { List<object> l = o as List<object>; return l != null && l.Count > i && l[i] is double ? (double)l[i] : double.NaN; }
+
+        void Loop()
+        {
+            int infoAt = -100000, lastIn = -100000;
+            using (Wc3 w = new Wc3())
+            {
+                w.Proxy = null; w.Encoding = Encoding.UTF8;
+                while (true)
+                {
+                    Thread.Sleep(On && Telemetry.InTank ? 150 : 500);
+                    int now = Environment.TickCount;
+                    if (!On || !Telemetry.InTank)
+                    {
+                        if (!On) { lock (lk) { tracks.Clear(); } Status = Lang.T("꺼져 있음"); }
+                        else Status = Lang.T("탱크를 타면 시작합니다");
+                        lock (lk) foreach (FoeTrack t in tracks) t.Live = false;
+                        continue;
+                    }
+                    try
+                    {
+                        if (now - infoAt > 3000 || now - lastIn > 3000)
+                        {
+                            infoAt = now;
+                            Dictionary<string, object> mi = MiniJson.Parse(w.DownloadString(Base + "map_info.json")) as Dictionary<string, object>;
+                            object a, b;
+                            if (mi != null && mi.TryGetValue("map_min", out a) && mi.TryGetValue("map_max", out b))
+                            {
+                                double x0 = At(a, 0), y0 = At(a, 1), x1 = At(b, 0), y1 = At(b, 1);
+                                string key = x0 + "," + y0 + "," + x1 + "," + y1 + "," + Nd(mi, "map_generation");
+                                // 미니맵은 지도 전체가 아니라 전투 구역(격자 자리)만 보여 줌 (2026-12-22 시험 주행: 지도 4096m 가운데 1600m, 적 표시 7개 모두 맞음)
+                                double gx = double.NaN, gy = double.NaN, gw = double.NaN, gh = double.NaN;
+                                if (mi.TryGetValue("grid_zero", out a) && mi.TryGetValue("grid_size", out b)) { gx = At(a, 0); gy = At(a, 1); gw = At(b, 0); gh = At(b, 1); }
+                                if (double.IsNaN(gx + gy + gw + gh) || gw < 100 || gh < 100 || gx < x0 - 1 || gy > y1 + 1 || gx + gw > x1 + 1 || gy - gh < y0 - 1) { gx = x0; gy = y1; gw = x1 - x0; gh = y1 - y0; }
+                                key += "," + gx + "," + gy + "," + gw + "," + gh;
+                                if (!double.IsNaN(x0) && !double.IsNaN(x1) && x1 > x0 && y1 > y0 && key != mapKeyNow)
+                                {
+                                    SumImg si;
+                                    using (MemoryStream ms = new MemoryStream(w.DownloadData(Base + "map.img")))
+                                    using (Bitmap src = new Bitmap(ms))
+                                        si = Crop(src, (gx - x0) / (x1 - x0), (y1 - gy) / (y1 - y0), gw / (x1 - x0), gh / (y1 - y0));
+                                    lock (lk) { fullX = x0; fullY = y1; fullW = x1 - x0; fullH = y1 - y0; minX = gx; maxY = gy; mapW = gw; mapH = gh; map = si; fit = null; mapKeyNow = key; }
+                                }
+                            }
+                            else if (mapKeyNow != "") lock (lk) { map = null; fit = null; mapKeyNow = ""; mapW = double.NaN; tracks.Clear(); }   // 격납고: 전차를 고르기만 해도 army=tank 라서 지도가 없으면 쉼
+                        }
+                        lastIn = now;
+                        Read(MiniJson.Parse(w.DownloadString(Base + "map_obj.json")) as List<object>, now);
+                        CheckDead(now);
+                    }
+                    catch (WebException) { Thread.Sleep(700); }   // 게임이 바쁘면 가끔 시간 초과
+                    catch (Exception ex) { Program.Log(ex); Thread.Sleep(2000); }
+                }
+            }
+        }
+
+        // 지도 물체 → 적(빨강) 차량·비행기만. 점령 지점·비행장·출격 자리는 빨강이어도 뺌
+        void Read(List<object> arr, int now)
+        {
+            if (arr == null || double.IsNaN(mapW)) return;
+            List<double[]> ob = new List<double[]>();
+            List<FoeTrack> seen = new List<FoeTrack>(); double npu = double.NaN, npv = double.NaN;
+            foreach (object o in arr)
+            {
+                Dictionary<string, object> m = o as Dictionary<string, object>; if (m == null) continue;
+                double x = Nd(m, "x"), y = Nd(m, "y"); if (double.IsNaN(x) || double.IsNaN(y)) continue;
+                x = (fullX + x * fullW - minX) / mapW; y = (maxY - fullY + y * fullH) / mapH;   // 지도 전체 0~1 → 미니맵에 보이는 구역 0~1
+                string type = MiniJson.Str(m, "type"), icon = MiniJson.Str(m, "icon") ?? "";
+                if (icon == "Player") { npu = x; npv = y; continue; }
+                bool airc = type == "aircraft";
+                if (type != "ground_model" && !airc) continue;
+                ob.Add(new double[] { x, y });
+                object col; if (!m.TryGetValue("color[]", out col)) continue;
+                if (!(At(col, 0) >= 180 && At(col, 1) <= 100 && At(col, 2) <= 100)) continue;
+                FoeTrack f = new FoeTrack(); f.X = minX + x * mapW; f.Y = maxY - y * mapH; f.Air = airc; f.Icon = icon; f.SeenAt = now; f.Live = true;
+                double dx = Nd(m, "dx"), dy = Nd(m, "dy"); f.DX = double.IsNaN(dx) ? 0 : dx; f.DY = double.IsNaN(dy) ? 0 : dy;
+                seen.Add(f);
+            }
+            lock (lk) { pu = npu; pv = npv; objs = ob; Merge(tracks, seen, now, KeepMs); }
+        }
+
+        // 이번에 보인 적을 기억과 짝짓기 (가까운 것끼리). 짝이 없는 기억 = 사라진 적.
+        // 사라졌던 적이 근처에 다시 나타나면 같은 적으로 보고 남은 표시를 지움. 너무 먼 것은 다른 적으로 봄
+        public static void Merge(List<FoeTrack> tracks, List<FoeTrack> seen, int now, int keepMs)
+        {
+            List<double[]> pairs = new List<double[]>();
+            for (int i = 0; i < tracks.Count; i++)
+                for (int j = 0; j < seen.Count; j++)
+                {
+                    FoeTrack a = tracks[i], b = seen[j];
+                    if (a.Air != b.Air || a.Icon != b.Icon) continue;
+                    double dt = (now - a.SeenAt) / 1000.0, d = Math.Sqrt((a.X - b.X) * (a.X - b.X) + (a.Y - b.Y) * (a.Y - b.Y));
+                    double lim = a.Air ? Math.Min(3000, 80 + 400 * dt) : Math.Min(150, 25 + 15 * dt);
+                    if (d <= lim) pairs.Add(new double[] { d, i, j });
+                }
+            pairs.Sort(delegate (double[] p, double[] q) { return p[0].CompareTo(q[0]); });
+            bool[] ut = new bool[tracks.Count], us = new bool[seen.Count];
+            foreach (double[] p in pairs)
+            {
+                int i = (int)p[1], j = (int)p[2]; if (ut[i] || us[j]) continue;
+                ut[i] = us[j] = true;
+                FoeTrack a = tracks[i], b = seen[j]; a.X = b.X; a.Y = b.Y; a.DX = b.DX; a.DY = b.DY; a.SeenAt = now; a.Live = true; a.Dead = false;
+            }
+            for (int i = 0; i < ut.Length; i++) if (!ut[i]) tracks[i].Live = false;
+            for (int j = 0; j < us.Length; j++) if (!us[j]) tracks.Add(seen[j]);
+            tracks.RemoveAll(delegate (FoeTrack t) { return !t.Live && now - t.SeenAt > keepMs; });
+        }
+
+        // 방금 사라진 적 자리에 게임이 해골(동그란 테 안, 노랑 → 옅은 빨강)을 띄웠으면 파괴된 것 → 남은 표시를 안 그림 (2026-12-22 사용자: 파괴된 적은 빼기)
+        int deadAt = -100000;
+        void CheckDead(int now)
+        {
+            if (!Visible || now - deadAt < 250) return;
+            List<FoeTrack> c = new List<FoeTrack>(); List<double[]> at = new List<double[]>(); Rectangle r;
+            lock (lk)
+            {
+                if (fit == null || now - fitOkAt > 4000) return;
+                r = Rectangle.FromLTRB((int)Math.Floor(fit.X) - 14, (int)Math.Floor(fit.Y) - 14, (int)Math.Ceiling(fit.X + fit.S) + 14, (int)Math.Ceiling(fit.Y + fit.S) + 14);
+                r.Intersect(Screen.PrimaryScreen.Bounds);
+                foreach (FoeTrack t in tracks)
+                {
+                    if (t.Live || t.Dead || now - t.SeenAt > 12000) continue;
+                    double u = ((t.X - minX) / mapW - fit.U0) / fit.Span, v = ((maxY - t.Y) / mapH - fit.V0) / fit.Span; if (u < 0 || v < 0 || u > 1 || v > 1) continue;
+                    c.Add(t); at.Add(new double[] { fit.X + u * fit.S - r.X, fit.Y + v * fit.S - r.Y });
+                }
+            }
+            if (c.Count == 0) return;
+            deadAt = now; double k = Screen.PrimaryScreen.Bounds.Height / 1440.0; bool[] dead = new bool[c.Count];
+            using (Bitmap b = new Bitmap(r.Width, r.Height, PixelFormat.Format24bppRgb))
+            {
+                using (Graphics g = Graphics.FromImage(b)) g.CopyFromScreen(r.X, r.Y, 0, 0, r.Size);
+                for (int i = 0; i < c.Count; i++) dead[i] = Skull(b, at[i][0], at[i][1], k) >= 0.55;
+            }
+            lock (lk) for (int i = 0; i < c.Count; i++) if (dead[i] && !c[i].Live) c[i].Dead = true;
+        }
+        // 해골 둘레의 동그란 테(2560x1440 에서 반지름 9.5px)가 얼마나 이어져 있는지 0~1. 바깥도 같은 색이면(모래·단풍 지형) 0
+        public static double Skull(Bitmap b, double x, double y, double k)
+        {
+            double best = 0;
+            for (double dy = -3 * k; dy <= 3 * k + 0.01; dy += k) for (double dx = -3 * k; dx <= 3 * k + 0.01; dx += k)
+                    for (double q = 9; q <= 10.01; q += 0.5)
+                    {
+                        double f = Arc(b, x + dx, y + dy, q * k); if (f <= best || f < 0.4) continue;
+                        if (Arc(b, x + dx, y + dy, 12.8 * k) > f - 0.35) continue;
+                        best = f;
+                    }
+            return best;
+        }
+        static double Arc(Bitmap b, double x, double y, double r)
+        {
+            int c = 0;
+            for (int a = 0; a < 36; a++)
+            {
+                int i = (int)Math.Round(x + r * Math.Cos(a * Math.PI / 18)), j = (int)Math.Round(y + r * Math.Sin(a * Math.PI / 18));
+                if (i < 0 || j < 0 || i >= b.Width || j >= b.Height) continue;
+                Color p = b.GetPixel(i, j);
+                int lo = Math.Min(p.R, p.G);   // 테가 1px 이라 대각선 쪽은 어둡게 번짐 → 밝기보다 색 비율로 봄 (2026-12-22 실제 화면 89장으로 고름)
+                if (lo > 95 && p.B < 0.3 * lo && Math.Abs(p.R - p.G) < 50 || p.R > 80 && p.R - p.G > 0.42 * p.R && p.R - p.B > 0.5 * p.R) c++;
+            }
+            return c / 36.0;
+        }
+
+        // 지도 그림에서 전투 구역만 잘라 1024 로
+        public static SumImg Crop(Bitmap src, double u, double v, double w, double h)
+        {
+            using (Bitmap sm = new Bitmap(1024, 1024, PixelFormat.Format24bppRgb))
+            {
+                using (Graphics g = Graphics.FromImage(sm))
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBilinear; g.PixelOffsetMode = PixelOffsetMode.Half;
+                    g.DrawImage(src, new Rectangle(0, 0, 1024, 1024), (float)(u * src.Width), (float)(v * src.Height), (float)(w * src.Width), (float)(h * src.Height), GraphicsUnit.Pixel);
+                }
+                return new SumImg(sm, false);
+            }
+        }
+        // 게임 기본 자리: 2560x1440 에서 (2114, 994) 432px = 오른쪽·아래 여백 14px. 먼저 여기를 보고, 아니면 훑어 찾음
+        public static MiniFit Usual(Rectangle sb)
+        {
+            double k = sb.Height / 1440.0; MiniFit f = new MiniFit(); f.S = 432 * k; f.X = sb.Right - 14 * k - f.S; f.Y = sb.Bottom - 14 * k - f.S; return f;
+        }
+
+        static SumImg Grab(Rectangle r)
+        {
+            using (Bitmap b = new Bitmap(r.Width, r.Height, PixelFormat.Format24bppRgb))
+            {
+                using (Graphics g = Graphics.FromImage(b)) g.CopyFromScreen(r.X, r.Y, 0, 0, r.Size);
+                return new SumImg(b, true);
+            }
+        }
+
+        // 미니맵 자리 찾기 (뒤에서): 처음엔 오른쪽 아래를 훑고, 찾은 뒤엔 2초마다 그 자리에 아직 있는지만 봄
+        void FitLoop()
+        {
+            MiniFit prev = null; int miss = 0, tries = 0; string triedKey = ""; bool had = false;   // had = 이 지도에서 한 번이라도 찾음
+            while (true)
+            {
+                Thread.Sleep(prev != null ? 900 : 2000);
+                try
+                {
+                    if (!On || !Telemetry.InTank || !Visible) { prev = null; continue; }
+                    SumImg mp; double u, v; MiniFit f; string key; List<double[]> ob;
+                    lock (lk) { mp = map; u = pu; v = pv; f = fit; key = mapKeyNow; ob = objs; }
+                    if (mp == null) { Status = Lang.T("지도 그림을 기다리는 중"); continue; }
+                    if (Refind) { Refind = false; f = null; prev = null; tries = 0; SavedRect = ""; lock (lk) fit = null; }
+                    if (key != triedKey) { triedKey = key; tries = 0; miss = 0; prev = null; had = false; }
+                    Rectangle sb = Screen.PrimaryScreen.Bounds; double k = sb.Height / 1440.0;
+                    bool guess = f == null && prev == null; if (guess) f = FromSaved(sb) ?? Usual(sb);
+                    if (f != null)
+                    {
+                        Rectangle r = Rectangle.FromLTRB((int)Math.Floor(f.X), (int)Math.Floor(f.Y), (int)Math.Ceiling(f.X + f.S), (int)Math.Ceiling(f.Y + f.S));
+                        SumImg im = Grab(r);
+                        MiniFit g = MiniMatch.FindView(mp, im, f, r.X, r.Y, u, v, ob, k);
+                        if (g != null && g.Good) { miss = 0; if (!had) { had = true; Note("미니맵 확인 " + Desc(g)); } Set(g); continue; }
+                        if (++miss < 3 && !guess) continue;
+                        // 그 자리에 미니맵이 안 보임 (관전·출격 화면 등) → 표시를 멈춤. 오래 안 보이면 처음부터 다시 찾음
+                        lock (lk) fit = null;
+                        Status = Lang.T("미니맵이 안 보임 (다시 찾는 중)");
+                        if (miss < (had ? 8 : 2)) continue;
+                    }
+                    if (tries > 40) { Status = Lang.T("미니맵을 못 찾음"); continue; }
+                    tries++;
+                    int rw = Math.Min(sb.Width, (int)(1000 * k)), rh = Math.Min(sb.Height, (int)(900 * k));
+                    Rectangle reg = new Rectangle(sb.Right - rw, sb.Bottom - rh, rw, rh);
+                    MiniFit n = MiniMatch.Find(mp, Grab(reg), u, v, ob, k, 130 * k, 170 * k);
+                    if (n != null) { n.X += reg.X; n.Y += reg.Y; }
+                    if (n == null || !n.Good)
+                    {
+                        Status = Lang.T("미니맵 찾는 중");
+                        if (tries == 1 || tries == 10) Note("미니맵 못 찾음 " + tries + "번째, 가장 닮은 곳 " + (n == null ? "-" : Desc(n)));
+                        if (tries == 3) SavePic(reg);
+                        prev = null; continue;
+                    }
+                    // 두 번 연속 같은 자리여야 믿음 (뒤 풍경은 계속 바뀌고 미니맵은 그대로)
+                    if (prev != null && Math.Abs(prev.X - n.X) < 4 && Math.Abs(prev.Y - n.Y) < 4 && Math.Abs(prev.S - n.S) < 5)
+                    {
+                        Set(n); prev = null; miss = 0; tries = 0; had = true;
+                        SavedRect = string.Format(CultureInfo.InvariantCulture, "{0:0.0},{1:0.0},{2:0.0}@{3}x{4}", n.X - sb.X, n.Y - sb.Y, n.S, sb.Width, sb.Height); SavedChanged = true;
+                        Note("미니맵 찾음 " + Desc(n)); SavePic(reg);
+                    }
+                    else prev = n;
+                }
+                catch (Exception ex) { Program.Log(ex); Thread.Sleep(5000); }
+            }
+        }
+        static string Desc(MiniFit n) { return string.Format(CultureInfo.InvariantCulture, "x={0:0} y={1:0} 크기={2:0} 보이는 범위={3:0.00} 닮음={4:0.00} 표시 맞음={5:0.00}/{6}", n.X, n.Y, n.S, n.Span, n.Score, n.Hit, n.Seen); }
+        void Set(MiniFit g)
+        {
+            lock (lk) { fit = g; fitSeq++; fitOkAt = Environment.TickCount; }
+            Status = Lang.T("미니맵 찾음 (") + (int)g.X + ", " + (int)g.Y + ", " + (int)g.S + " px" + (g.Span < 0.98 ? ", " + (1 / g.Span).ToString("0.0", CultureInfo.InvariantCulture) + Lang.T("배 확대") : "") + ")";
+        }
+        MiniFit FromSaved(Rectangle sb)
+        {
+            string[] p = (SavedRect ?? "").Split('@'); if (p.Length != 2 || p[1] != sb.Width + "x" + sb.Height) return null;
+            string[] q = p[0].Split(','); double x, y, s; if (q.Length != 3) return null;
+            if (!double.TryParse(q[0], NumberStyles.Float, CultureInfo.InvariantCulture, out x) || !double.TryParse(q[1], NumberStyles.Float, CultureInfo.InvariantCulture, out y) || !double.TryParse(q[2], NumberStyles.Float, CultureInfo.InvariantCulture, out s) || s < 80) return null;
+            MiniFit f = new MiniFit(); f.X = x + sb.X; f.Y = y + sb.Y; f.S = s; return f;
+        }
+        // 점검용: 화면 오른쪽 아래 한 장 (이 컴퓨터에만, 같은 이름으로 덮어씀)
+        static void SavePic(Rectangle r)
+        {
+            try
+            {
+                using (Bitmap b = new Bitmap(r.Width, r.Height, PixelFormat.Format24bppRgb))
+                {
+                    using (Graphics g = Graphics.FromImage(b)) g.CopyFromScreen(r.X, r.Y, 0, 0, r.Size);
+                    b.Save(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "지상전_점검.png"), ImageFormat.Png);
+                }
+            }
+            catch { }
+        }
+
+        // 그릴 것: 사라진 적만. {화면 x, y, 사라진 뒤 지난 비율 0~1, 방향 dx, dy, 비행기면 1}
+        public bool Ghosts(out Rectangle rect, List<double[]> res, out int seq)
+        {
+            rect = Rectangle.Empty; seq = 0; int now = Environment.TickCount;
+            lock (lk)
+            {
+                if (fit == null || double.IsNaN(mapW) || now - fitOkAt > 8000) return false;
+                seq = fitSeq;
+                rect = Rectangle.FromLTRB((int)Math.Round(fit.X), (int)Math.Round(fit.Y), (int)Math.Round(fit.X + fit.S), (int)Math.Round(fit.Y + fit.S));
+                foreach (FoeTrack t in tracks)
+                {
+                    int age = now - t.SeenAt;
+                    if (t.Live || t.Dead || age < 700 || age > KeepMs || (t.Air && !KeepAir)) continue;
+                    double u = ((t.X - minX) / mapW - fit.U0) / fit.Span, v = ((maxY - t.Y) / mapH - fit.V0) / fit.Span;
+                    if (u < 0 || v < 0 || u > 1 || v > 1) continue;
+                    res.Add(new double[] { u * fit.S, v * fit.S, age / (double)KeepMs, t.DX, t.DY, t.Air ? 1 : 0 });
+                }
+            }
+            return true;
+        }
+    }
+
+    // 미니맵 위에 겹치는 창 (클릭 통과)
+    class GroundOverlay : Form
+    {
+        public GroundOverlay()
+        {
+            FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual;
+            TopMost = true; Text = Lang.T("WT HUD - 지상전 미니맵");
+        }
+        protected override bool ShowWithoutActivation { get { return true; } }
+        protected override CreateParams CreateParams
+        {
+            get { CreateParams cp = base.CreateParams; cp.ExStyle |= 0x80000 | 0x20 | 0x80 | 0x08000000 | 0x8; return cp; }   // 레이어드 · 클릭 통과 · 툴창 · 포커스 안 뺏음 · 맨 위
+        }
+        static readonly int[][] Alphas = { new int[] { 120, 35 }, new int[] { 165, 55 }, new int[] { 215, 85 } };   // 연하게 · 보통 · 진하게: 막 사라졌을 때 → 끝날 때
+        public static void PaintGhosts(Graphics g, List<double[]> ghosts, int strength, float k)
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            int[] al = Alphas[Math.Max(0, Math.Min(2, strength))];
+            foreach (double[] q in ghosts)
+            {
+                float x = (float)q[0], y = (float)q[1], r = 8f * k; int a = (int)(al[0] + (al[1] - al[0]) * q[2]);
+                PointF[] pts;
+                if (q[5] > 0 && (q[3] != 0 || q[4] != 0))   // 비행기 = 가던 쪽을 보는 세모
+                {
+                    double l = Math.Sqrt(q[3] * q[3] + q[4] * q[4]); float dx = (float)(q[3] / l), dy = (float)(q[4] / l);
+                    pts = new PointF[] { new PointF(x + dx * r * 1.2f, y + dy * r * 1.2f), new PointF(x - dx * r - dy * r * 0.8f, y - dy * r + dx * r * 0.8f), new PointF(x - dx * r + dy * r * 0.8f, y - dy * r - dx * r * 0.8f) };
+                }
+                else pts = new PointF[] { new PointF(x, y - r), new PointF(x + r, y), new PointF(x, y + r), new PointF(x - r, y) };   // 차량 = 마름모
+                using (SolidBrush br = new SolidBrush(Color.FromArgb(a, 255, 45, 35))) g.FillPolygon(br, pts);
+                using (Pen pn = new Pen(Color.FromArgb(a, 0, 0, 0), 1.4f * k)) { pn.LineJoin = LineJoin.Round; g.DrawPolygon(pn, pts); }
+            }
+        }
+        public void Draw(Rectangle reg, List<double[]> ghosts, int strength, float k)
+        {
+            Bounds = reg;
+            int W = Math.Max(1, reg.Width), H = Math.Max(1, reg.Height);
+            using (Bitmap bmp = new Bitmap(W, H, PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(bmp)) { g.Clear(Color.Transparent); PaintGhosts(g, ghosts, strength, k); }
+                IntPtr scr = N.GetDC(IntPtr.Zero), mem = N.CreateCompatibleDC(scr), hb = IntPtr.Zero, old = IntPtr.Zero;
+                try
+                {
+                    hb = bmp.GetHbitmap(Color.FromArgb(0));
+                    old = N.SelectObject(mem, hb);
+                    N.SIZE sz = new N.SIZE(); sz.cx = W; sz.cy = H;
+                    N.POINT src = new N.POINT(), dst = new N.POINT(); dst.x = reg.X; dst.y = reg.Y;
+                    N.BLENDFUNCTION bf = new N.BLENDFUNCTION();
+                    bf.BlendOp = 0; bf.BlendFlags = 0; bf.SourceConstantAlpha = 255; bf.AlphaFormat = 1;
+                    IntPtr pd = Marshal.AllocHGlobal(8);
+                    try { Marshal.StructureToPtr(dst, pd, false); N.UpdateLayeredWindow(Handle, scr, pd, ref sz, mem, ref src, 0, ref bf, 2); }
+                    finally { Marshal.FreeHGlobal(pd); }
+                }
+                finally
+                {
+                    if (old != IntPtr.Zero) N.SelectObject(mem, old);
+                    if (hb != IntPtr.Zero) N.DeleteObject(hb);
+                    N.DeleteDC(mem);
+                    N.ReleaseDC(IntPtr.Zero, scr);
+                }
+            }
+        }
+    }
+
     class App : ApplicationContext
     {
+        public readonly GroundMap Ground = new GroundMap();
+        public readonly ChatTranslator ChatTr = new ChatTranslator();
+        public int ChatScroll; int chatTotalSeen; public bool FlightOn;
+        // 게임 채팅창 위 [채팅][전투] 탭: 고른 탭 밑에 주황 줄(255,85,36). 2560x1440 에서 y 1184, 채팅 탭 x 14~72, 전투 탭 x 74~130 (2026-12-16 Alt 누른 화면에서 잼)
+        // 탭은 Alt 를 눌렀을 때만 보이므로 마지막으로 본 탭을 기억. 전투 탭이면 번역 칸을 숨겨 게임 전투 기록이 보이게
+        public bool ChatCombatTab; int chatTabAt;
+        void CheckChatTab()
+        {
+            int now = Environment.TickCount;
+            if (now - chatTabAt < 150) return;
+            chatTabAt = now;
+            try
+            {
+                using (Bitmap b = new Bitmap(120, 3, PixelFormat.Format24bppRgb))
+                {
+                    using (Graphics g = Graphics.FromImage(b)) CopyRef(g, 14, 1183, 120, 3);
+                    int chat = 0, cmb = 0;
+                    for (int y = 0; y < 3; y++)
+                        for (int x = 0; x < 120; x++)
+                        {
+                            Color q = b.GetPixel(x, y);
+                            if (q.R > 200 && q.G > 45 && q.G < 135 && q.B < 95) { if (x < 58) chat++; else if (x > 62) cmb++; }
+                        }
+                    // 탭을 바꾸는 순간·마우스를 올린 탭은 줄이 반쯤만 보임 → 확실히 더 긴 쪽으로 (찍은 사진 14장으로 확인)
+                    if (chat > 60 && chat > cmb + 40) ChatCombatTab = false;
+                    else if (cmb > 60 && cmb > chat + 40) ChatCombatTab = true;
+                }
+            }
+            catch { }
+        }   // 채팅 번역 칸: Alt+휠로 넘긴 채팅 수, 비행 중인지
+        // Alt 를 누른 채 번역 칸 위에서 휠 → 지난 채팅 보기 (위로 = 옛 채팅). 칸 위가 아니거나 Alt 가 아니면 게임에 그대로 넘김
+        bool ChatWheel(int x, int y, int delta)
+        {
+            if (!Cfg.ChatTranslate || (N.GetAsyncKeyState(0x12) & 0x8000) == 0) return false;
+            HudItem it = FindItem("chattr");
+            if (it == null || !it.Visible || !it.Bounds.Contains(x, y)) return false;
+            int n = ChatTr.Live().Count;
+            ChatScroll = Math.Max(0, Math.Min(Math.Max(0, n - 1), ChatScroll + (delta > 0 ? 1 : -1)));
+            return true;
+        }
         public readonly Settings Cfg;
         readonly Telemetry tel = new Telemetry();
         readonly RwrReader rwr = new RwrReader();
@@ -3875,6 +5660,22 @@ namespace WtHud
         readonly NotifyIcon tray = new NotifyIcon();
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
         readonly HotkeyWindow hk;
+        HotkeyWindow hkChat; MyChatForm myChat;
+        // 내 채팅 영어로: 단축키 등록 (설정에서 키를 바꾸면 다시 부름). 다른 프로그램이 쓰는 키면 false
+        public bool RegisterMyChat()
+        {
+            if (hkChat == null) return false;
+            hkChat.Unregister();
+            bool ok = Cfg.MyChatKey == Keys.None || hkChat.Register(Cfg.MyChatKey);
+            MyChatForm.Note("단축키 " + Cfg.MyChatKey + (ok ? " 등록됨" : " 등록 실패 (다른 프로그램이 쓰는 중)"));
+            return ok;
+        }
+        void OpenMyChat()
+        {
+            MyChatForm.Note("단축키 눌림");
+            try { if (myChat == null || myChat.IsDisposed) myChat = new MyChatForm(); myChat.Open(); }
+            catch (Exception ex) { Program.Log(ex); }
+        }
         public double CamYaw, CamPitch;   // 카메라가 기수에서 돌아간 각도(도): 좌우 = 게임 나침반 시야 부채꼴, 위아래 = 우클릭 중 마우스
         double coneYaw = double.NaN; int coneAt = -100000; double coneConf;
         Bitmap coneBmp;
@@ -3904,7 +5705,8 @@ namespace WtHud
         readonly int ownPid = Process.GetCurrentProcess().Id;
         bool editing, force = true, fgOk = true;
         int tick;
-        string lastSig = "";
+        string lastSig = "", lastScanKey = "", lastClimbKey = "";
+        HudItem scanItem, climbItem;
         ToolStripMenuItem miEdit, miHideFg, miSize;
         ControlForm form;
         public Icon AppIcon;
@@ -3913,7 +5715,7 @@ namespace WtHud
         public bool Editing { get { return editing; } }
         public HudData Current { get { return tel.Get(); } }
 
-        public static readonly string[] PalNames = { "초록", "노랑", "하늘", "흰색", "빨강", "주황" };
+        public static readonly string[] PalNames = { Lang.T("초록"), Lang.T("노랑"), Lang.T("하늘"), Lang.T("흰색"), Lang.T("빨강"), Lang.T("주황") };
         public static readonly Color[] PalColors = {
             Color.FromArgb(60, 255, 110), Color.FromArgb(255, 201, 60), Color.FromArgb(127, 212, 255),
             Color.White, Color.FromArgb(255, 80, 80), Color.FromArgb(255, 150, 40) };
@@ -3935,6 +5737,12 @@ namespace WtHud
             items.Add(new GBarItem(this));
             items.Add(new HomeBarItem(this));
             for (int k = 0; k < 4; k++) items.Add(new AirMarkItem(this, k));
+            items.Add(new ScanBoxItem(this));
+            items.Add(new ChatTrItem(this));
+            ChatTr.On = Cfg.ChatTranslate; ChatTr.Start();
+            Ground.SavedRect = Cfg.GroundRect; ApplyGround(); Ground.Start();
+            WheelHook.OnWheel = ChatWheel; WheelHook.Install();
+            bool scanNew = !Cfg.KnowsItem("twsbox");   // 새로 생긴 항목은 처음에 꺼 둠
             MigrateInds();
             if (!Cfg.StateAlertsDone)
             {
@@ -3946,6 +5754,7 @@ namespace WtHud
                 Cfg.Save();
             }
             foreach (HudItem it in items) it.Cfg = Cfg.Item(it.Key);
+            if (scanNew) { Cfg.Item("twsbox").Visible = false; Cfg.Save(); }
             MigrateLayout(Cfg.LayoutW > 0 ? Cfg.LayoutW : RefW, Cfg.LayoutH > 0 ? Cfg.LayoutH : RefH);
             foreach (HudItem it in items)
             {
@@ -3955,6 +5764,8 @@ namespace WtHud
             BuildTray();
             hk = new HotkeyWindow(ToggleEdit);
             bool hkOk = hk.Register(Cfg.Hotkey);
+            hkChat = new HotkeyWindow(OpenMyChat);
+            RegisterMyChat();
             tel.LoadAbRates(Cfg.AbRates);
             tel.Start();
             rwr.AreaX = Cfg.RwrX; rwr.AreaY = Cfg.RwrY; rwr.AreaSize = Cfg.RwrSize;
@@ -3968,9 +5779,10 @@ namespace WtHud
             N.timeBeginPeriod(1);   // 이 프로그램의 타이머를 1ms 단위로 (링을 100번/초 그리려고). 프로그램이 끝나면 저절로 풀림
             Thread rt = new Thread(RingLoop); rt.IsBackground = true; rt.Priority = ThreadPriority.AboveNormal; rt.Name = "ring"; rt.Start();
             if (!hkOk)
-                tray.ShowBalloonTip(5000, "WT HUD", Cfg.Hotkey + " 키를 쓸 수 없어 단축키가 꺼졌습니다.\n설정 창의 편집 모드 버튼을 쓰세요.", ToolTipIcon.Warning);
-            if (Cfg.ShowWindowOnStart && !Quiet) ShowControl();
-            else tray.ShowBalloonTip(4000, "WT HUD 실행 중", "작업 표시줄 HUD 아이콘 더블클릭 : 설정 창", ToolTipIcon.Info);
+                tray.ShowBalloonTip(5000, "WT HUD", Cfg.Hotkey + Lang.T(" 키를 쓸 수 없어 단축키가 꺼졌습니다.\n설정 창의 편집 모드 버튼을 쓰세요."), ToolTipIcon.Warning);
+            if (StartPage >= 0) { ShowControl(); form.ShowPage(StartPage); }
+            else if (Cfg.ShowWindowOnStart && !Quiet) ShowControl();
+            else tray.ShowBalloonTip(4000, Lang.T("WT HUD 실행 중"), Lang.T("작업 표시줄 HUD 아이콘 더블클릭 : 설정 창"), ToolTipIcon.Info);
             if (StartEdit)   // 점검용 --edit : 켜자마자 편집 모드 (해상도 시험 화면 찍기)
             {
                 System.Windows.Forms.Timer et = new System.Windows.Forms.Timer(); et.Interval = 1500;
@@ -3979,6 +5791,14 @@ namespace WtHud
             }
         }
         public static bool StartEdit;
+        public static int StartPage = -1;   // --page N : 켜자마자 설정 창의 그 페이지를 엶 (언어를 바꾼 뒤)
+        // 언어를 바꾸면 스스로 다시 켜짐. 새 프로그램은 이 프로그램이 끝날 때까지 기다림 (--restart)
+        public void Restart(int page)
+        {
+            Cfg.Save();
+            System.Diagnostics.Process.Start(Application.ExecutablePath, "--restart --page " + page);
+            Quit();
+        }
 
         public IndCfg Ind(string id) { return Cfg.Ind(id); }
         public int TextOrderKey(IndDef x) { int i = Cfg.TextOrder.IndexOf(x.Id); return i >= 0 ? i : 10000 + Inds.All.IndexOf(x); }
@@ -4042,6 +5862,694 @@ namespace WtHud
             pt = new PointF((float)(b.X + W / 2f + ux * t), (float)(b.Y + H / 2f + uy * t));
             arrow = Math.Atan2(uy, ux);
             return false;
+        }
+
+        // ProjectSky 와 같은 계산이지만 화면 가장자리로 끌어오지 않음. 카메라 뒤쪽이면 false
+        public bool ProjectRaw(double relAz, double elev, double pitch, out PointF pt)
+        {
+            Rectangle b = Screen.PrimaryScreen.Bounds;
+            float W = b.Width, H = b.Height;
+            // 기수 표시를 못 찾을 때의 기수 자리: 수평 비행에서 잰 기수 표시 자리(화면 가운데에서 112 px 위, 2560x1440)
+            float ox = b.X + W / 2f, oy = b.Y + H / 2f - 112f * H / 1440f;
+            double f = (W / 2.0) / Math.Tan(Cfg.CamFov / 2.0 * Math.PI / 180);
+            double a = relAz * Math.PI / 180, e = elev * Math.PI / 180, p = (double.IsNaN(pitch) ? 0 : pitch) * Math.PI / 180;
+            double dx = Math.Cos(e) * Math.Sin(a), dy = Math.Cos(e) * Math.Cos(a), dz = Math.Sin(e);
+            double vx = dx, vy = -dy * Math.Sin(p) + dz * Math.Cos(p), vz = dy * Math.Cos(p) + dz * Math.Sin(p);
+            pt = PointF.Empty;
+            if (vz <= 0.05) return false;
+            pt = new PointF((float)(ox + f * vx / vz), (float)(oy - f * vy / vz));
+            return true;
+        }
+
+        // ---- M 큰 지도: 적이 있던 칸 ----
+        readonly Dictionary<long, int> enemyCells = new Dictionary<long, int>();   // (열<<32 | 행) → 마지막으로 본 시각
+        double[] cellsGrid; int cellsValidAt, mapHeldSince, mapFitAt = -100000, mapDrawnAt = -100000;
+        MapCellOverlay mapOv;
+        volatile bool mapBusy;
+        readonly object mapLk = new object();
+        Rectangle mapReg; float mapS, mapOx, mapOy; bool mapFit; int mapScore, mapFitSeq, mapDrawnSeq;
+        object[] pendingFit;   // 뒤에서 맞춘 결과 → 기억에 넣기 (key, reg, S, ox, oy)
+        public string MapDbg = "";
+        public string CellNew = "";   // 점검용: 새로 칠한 칸 (기록에 쓰고 비움)
+
+        // 지도 자리는 판(지도)마다 한 번만 맞추고 기억 (사용자: 지도 위치는 고정) → 키 = 시험 비행/전투 + 지도 칸 값
+        readonly Dictionary<string, object[]> mapFitCache = new Dictionary<string, object[]>();
+        string mapKey = "";
+
+        // ---- 지상전: 미니맵에서 사라진 적 ----
+        GroundOverlay gndOv; int gndDrawnAt = -100000;
+        public void ApplyGround() { Ground.On = Cfg.GroundKeep; Ground.KeepAir = Cfg.GroundAir; Ground.KeepMs = Cfg.GroundSec * 1000; gndDrawnAt = -100000; }
+        void UpdateGround()
+        {
+            int now = Environment.TickCount;
+            if (Ground.SavedChanged) { Ground.SavedChanged = false; Cfg.GroundRect = Ground.SavedRect; Cfg.Save(); }
+            // 큰 지도(M)·점수판(Tab)·메뉴가 열려 있으면 숨김. Alt 는 커서만 보이는 것이라 그대로 둠
+            bool vis = Ground.On && Telemetry.InTank && fgKind == 1 && !KeyDown(0x4D) && !KeyDown(0x09) && (KeyDown(0x12) || !GameMenuOpen());
+            Ground.Visible = vis;
+            if (!vis) { if (gndOv != null && gndOv.Visible) gndOv.Hide(); return; }
+            if (now - gndDrawnAt < 150) return;
+            gndDrawnAt = now;
+            Rectangle r; int seq; List<double[]> gs = new List<double[]>();
+            if (!Ground.Ghosts(out r, gs, out seq) || gs.Count == 0) { if (gndOv != null && gndOv.Visible) gndOv.Hide(); return; }
+            if (gndOv == null) gndOv = new GroundOverlay();
+            gndOv.Draw(r, gs, Cfg.GroundAlpha, GameK);
+            if (!gndOv.Visible) gndOv.Show();
+            else if (tick % 25 == 0) N.SetWindowPos(gndOv.Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0010);
+        }
+
+        void UpdateMapCells(HudData d)
+        {
+            int now = Environment.TickCount;
+            Telemetry.SkipAi = Cfg.SkipAi;
+            if (d.Valid)
+            {
+                if (d.Grid != null && d.Grid[2] > 0 && d.Grid[3] > 0)
+                {
+                    bool same = cellsGrid != null;
+                    if (same) for (int i = 0; i < 4; i++) if (Math.Abs(cellsGrid[i] - d.Grid[i]) > 1e-6) same = false;
+                    if (!same) { enemyCells.Clear(); cellsGrid = d.Grid; }
+                    foreach (double[] e in d.EnemyXY)
+                    {
+                        int col = (int)Math.Floor((e[0] - cellsGrid[0]) / cellsGrid[2]), row = (int)Math.Floor((e[1] - cellsGrid[1]) / cellsGrid[3]);
+                        long ck = ((long)col << 32) | (uint)row;
+                        if (!enemyCells.ContainsKey(ck)) CellNew = (CellNew.Length > 200 ? "" : CellNew) + (char)(65 + row) + (col + 1) + "(" + e[0].ToString("0.000", CultureInfo.InvariantCulture) + "," + e[1].ToString("0.000", CultureInfo.InvariantCulture) + ")";
+                        enemyCells[ck] = now;
+                    }
+                    // 사라진 지 33초 넘은 칸은 지움
+                    List<long> old = new List<long>(); foreach (KeyValuePair<long, int> kv in enemyCells) if (now - kv.Value > 33000) old.Add(kv.Key);
+                    foreach (long k in old) enemyCells.Remove(k);
+                }
+                cellsValidAt = now;
+            }
+            else if (now - cellsValidAt > 60000) { enemyCells.Clear(); cellsGrid = null; }   // 1분 넘게 게임 밖 = 다음 판은 새로
+
+            bool held = Cfg.MapCells && d.Valid && fgKind == 1 && KeyDown(0x4D) && cellsGrid != null;
+            if (!held)
+            {
+                if (mapOv != null && mapOv.Visible) mapOv.Hide();
+                mapHeldSince = 0; lock (mapLk) mapFit = false;
+                return;
+            }
+            if (mapHeldSince == 0) mapHeldSince = now;
+            if (now - mapHeldSince < 250) return;   // 지도가 열리는 동안 기다림
+            string tt = Telemetry.LastTitle;
+            mapKey = (tt.Contains("시험") ? "T" : "B") + string.Join(",", Array.ConvertAll(cellsGrid, delegate (double v) { return v.ToString("0.#####", CultureInfo.InvariantCulture); }));
+            object[] cached;
+            if (mapFitCache.TryGetValue(mapKey, out cached))
+            {
+                lock (mapLk) { if (!mapFit) { mapReg = (Rectangle)cached[0]; mapS = (float)cached[1]; mapOx = (float)cached[2]; mapOy = (float)cached[3]; mapFit = true; mapFitSeq++; } }
+            }
+            // 아직 모르는 지도면 화면을 찍어 지도 위치 맞추기 (맞을 때까지 0.7초마다, 뒤에서). 맞으면 기억하고 다시 안 찍음
+            else if (!mapBusy && now - mapFitAt > 700)
+            {
+                string key = mapKey;
+                mapBusy = true; mapFitAt = now;
+                List<double[]> objs = new List<double[]>(d.MapObjXY);
+                Rectangle sb = Screen.PrimaryScreen.Bounds;
+                System.Threading.ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try
+                    {
+                        using (Bitmap bmp = new Bitmap(sb.Width, sb.Height, PixelFormat.Format32bppArgb))
+                        {
+                            using (Graphics g = Graphics.FromImage(bmp)) g.CopyFromScreen(sb.X, sb.Y, 0, 0, bmp.Size);
+                            Rectangle reg; float S, ox, oy; int sc;
+                            bool ok = MapMatch.Find(bmp, objs, out reg, out S, out ox, out oy, out sc);
+                            lock (mapLk)
+                            {
+                                mapScore = sc;
+                                if (ok) { reg.Offset(sb.X, sb.Y); mapReg = reg; mapS = S; mapOx = ox + sb.X; mapOy = oy + sb.Y; mapFit = true; mapFitSeq++; pendingFit = new object[] { key, reg, S, mapOx, mapOy }; }
+                                MapDbg = (ok ? "ok" : "no") + sc + "/" + objs.Count + " " + reg.X + "," + reg.Y + "," + reg.Width + " S" + (int)S;
+                            }
+                        }
+                    }
+                    catch (Exception ex) { Program.Log(ex); }
+                    finally { mapBusy = false; }
+                });
+            }
+            Rectangle r; float s0, x0, y0; bool fit; int seq;
+            lock (mapLk)
+            {
+                r = mapReg; s0 = mapS; x0 = mapOx; y0 = mapOy; fit = mapFit; seq = mapFitSeq;
+                if (pendingFit != null) { mapFitCache[(string)pendingFit[0]] = new object[] { pendingFit[1], pendingFit[2], pendingFit[3], pendingFit[4] }; pendingFit = null; }
+            }
+            if (!fit) return;
+            if (mapOv == null) mapOv = new MapCellOverlay();
+            if (seq != mapDrawnSeq || now - mapDrawnAt > 500)
+            {
+                mapOv.Draw(r, s0, x0, y0, cellsGrid, enemyCells, now);
+                mapDrawnSeq = seq; mapDrawnAt = now;
+            }
+            if (!mapOv.Visible) mapOv.Show();
+        }
+
+
+        // ScanMode 0 = 안 보임, 1 = 네모(ScanPts = 화면 좌표 테두리 점), 2 = 화면 밖(ScanPt 가장자리 + ScanArrow 방향)
+        public int ScanMode;
+        public PointF[] ScanPts = new PointF[0];
+        public RectangleF ScanBox;
+        public PointF ScanPt; public double ScanArrow;
+        double scA0 = double.NaN, scA1, scEl, scElH, scPitch = double.NaN;
+        // 키 입력 추적: Shift+A/D = 좌우, Shift+R/F = 위아래. 키를 누르는 동안 바로 움직임.
+        // 화면 읽기는 키를 놓고 0.6초 뒤, 여러 번 읽은 값이 서로 맞을 때만 위치를 바로잡음 (한 번씩 틀리게 읽어 네모가 떨리던 문제)
+        double kAz = double.NaN, kEl, kW = double.NaN, kH = 30, baseAz, baseEl, holdAz, holdEl;
+        double rateAz = 60, rateEl = 40;   // 도/초. 키를 누른 시간과 화면에서 움직인 각도로 배워 감
+        int scSizeAt = -100000, scRmbAt = -100000; float spanWas; string scVType;
+        // 기수 방향 표시(화면 좌표). 보이면 이것을 기준으로 네모를 그림 (마우스 조준·자유시점·급기동 모두)
+        float noseX, noseY; int noseAt = -100000, noseTryAt = -100000; Bitmap noseBmp;
+        void ReadNoseNow(int now)
+        {
+            try
+            {
+                Rectangle sb = Screen.PrimaryScreen.Bounds; float s = sb.Height / 1440f;
+                Rectangle r;
+                if (now - noseAt < 400) r = new Rectangle((int)noseX - (int)(220 * s), (int)noseY - (int)(220 * s), (int)(440 * s), (int)(440 * s));
+                else r = new Rectangle(sb.X + sb.Width / 12, sb.Y + sb.Height / 14, sb.Width * 10 / 12, sb.Height * 12 / 14);
+                r.Intersect(sb);
+                if (r.Width < 60 || r.Height < 60) return;
+                if (noseBmp == null || noseBmp.Width != r.Width || noseBmp.Height != r.Height) { if (noseBmp != null) noseBmp.Dispose(); noseBmp = new Bitmap(r.Width, r.Height, PixelFormat.Format32bppArgb); }
+                using (Graphics g = Graphics.FromImage(noseBmp)) g.CopyFromScreen(r.X, r.Y, 0, 0, noseBmp.Size);
+                float fx, fy;
+                if (NoseReader.Find(noseBmp, s, out fx, out fy))
+                {
+                    float nx = r.X + fx, ny = r.Y + fy;
+                    if (now - noseAt < 400) { noseX += (nx - noseX) * 0.6f; noseY += (ny - noseY) * 0.6f; } else { noseX = nx; noseY = ny; }
+                    noseAt = now;
+                }
+            }
+            catch (Exception ex) { Program.Log(ex); }
+        }
+        int scLastTick, scKeyAt = -100000, scReadAt = -100000, scSeenAt = -100000, scConeAt = -100000;
+        readonly List<double[]> scReads = new List<double[]>();   // {가운데 방위, 폭, 괄호 가운데, 괄호 높이, "=", 읽은 때}
+        // 레이더는 기체에 붙어 있음: 기체 롤만큼 네모를 돌리고, 자유시점(나침반 시야 부채꼴)만큼 옮김
+        double scRoll = double.NaN, scCamYaw, rollVote = 0, lastHdg = double.NaN; int lastHdgAt;
+        public int RollSign = 0;   // 0 = 아직 설정에서 안 읽음. aviahorizon_roll 부호: 선회 방향(나침반이 도는 쪽)으로 배워 감
+
+        static double Median(List<double> v) { v.Sort(); return v.Count == 0 ? double.NaN : v[v.Count / 2]; }
+
+        // 게임이 3인칭 화면에 그리는 안테나 표시로 네모 자리를 바로잡음 (2026-12-15).
+        // 파란 "—" = 탐색 범위 위 변 바로 위(0.55°)를 따라 좌우로, 파란 "|" = 오른 변 바로 오른쪽(1.65°)을 따라 위아래로 움직임.
+        // 기수 표시 기준으로 재면 F-15EX 70x30, 30x15 모두 0.1° 안으로 일정했음. 레이더 화면 읽기(격자·괄호)는 몇 °씩 흔들려서
+        // 네모 위 변이 "—" 보다 위였다 아래였다 했음 → 표시가 보이면 그 각도를 그대로 씀 (기체에 붙은 각도라 기동해도 안 바뀜).
+        const double MkOffE = 0.55, MkOffA = 1.65; const int MkHold = 6000;
+        double mkTop = double.NaN, mkRight = double.NaN, mkTopC = double.NaN, mkRightC = double.NaN; int mkTopN, mkRightN;
+        int mkTopAt = -100000, mkRightAt = -100000, mkTryAt = -100000, scResetAt = -100000;
+        // 게임 화면 캡처(한 번에 약 17 ms)와 표시 찾기는 따로 도는 스레드에서 함 → HUD 그리기가 밀리지 않음.
+        // (2026-12-15: 0.05초마다 HUD 스레드에서 캡처했더니 HUD 전체가 느려지고 네모도 늦게 따라감)
+        class MkRes { public int At; public double MovE, MovA; public bool NoseOk, ConeRead; public float NX, NY; public double ConeA = double.NaN, ConeConf; public List<float[]> H = new List<float[]>(), V = new List<float[]>(); }
+        // mkMovE/A: 키로 미리 옮긴 각도의 누적. 캡처 뒤 HUD 에 닿기까지(0.1~0.2초) 레이더가 더 움직인 만큼 읽은 값에 더해 줌 (안 그러면 옮기는 중에 지난 자리를 읽어 네모를 뒤로 끌어당겼음)
+        double mkMovE, mkMovA, mkReqMovE, mkReqMovA;
+        double mkSlewE0 = double.NaN, mkSlewA0 = double.NaN, mkHoldE, mkHoldA;
+        Rectangle mkReqT, mkReqR, mkReqN, mkReqC; float mkReqS, mkReqCx, mkReqCy, mkReqCR; volatile bool mkBusy; MkRes mkRes; readonly object mkLock = new object();
+        System.Threading.Thread mkThread; readonly System.Threading.AutoResetEvent mkGo = new System.Threading.AutoResetEvent(false);
+
+        static Bitmap MkGrab(ref Bitmap bmp, Rectangle r)
+        {
+            if (bmp == null || bmp.Width != r.Width || bmp.Height != r.Height) { if (bmp != null) bmp.Dispose(); bmp = new Bitmap(r.Width, r.Height, PixelFormat.Format32bppArgb); }
+            using (Graphics g = Graphics.FromImage(bmp)) g.CopyFromScreen(r.X, r.Y, 0, 0, bmp.Size);
+            return bmp;
+        }
+
+        // 화면 읽기 스레드: 기수 표시·나침반 부채꼴·안테나 표시를 한 번의 캡처로 같이 읽음.
+        // 게임 중엔 캡처가 크기와 상관없이 한 번에 40~50 ms 라(2026-12-15 측정) 횟수를 줄이는 게 핵심.
+        // 예전엔 기수(0.06초마다)·나침반(0.08초마다)을 HUD 스레드에서 따로 찍어서 HUD 가 거의 내내 멈춰 있었음(키 누름도 놓침)
+        void MkWorker()
+        {
+            Bitmap big = null;
+            while (true)
+            {
+                mkGo.WaitOne();
+                try
+                {
+                    Rectangle rt, rr, rn, rc; float s, ccx, ccy, cR;
+                    MkRes res = new MkRes();
+                    lock (mkLock) { rt = mkReqT; rr = mkReqR; rn = mkReqN; rc = mkReqC; s = mkReqS; ccx = mkReqCx; ccy = mkReqCy; cR = mkReqCR; res.MovE = mkReqMovE; res.MovA = mkReqMovA; }
+                    Rectangle u = Rectangle.Empty;
+                    foreach (Rectangle r in new Rectangle[] { rt, rr, rn, rc }) if (r.Width > 0 && r.Height > 0) u = u.IsEmpty ? r : Rectangle.Union(u, r);
+                    if (!u.IsEmpty)
+                    {
+                        res.At = Environment.TickCount;
+                        MkGrab(ref big, u);
+                        List<float[]> h = new List<float[]>(), v = new List<float[]>();
+                        if (rt.Width > 0) using (Bitmap b = big.Clone(new Rectangle(rt.X - u.X, rt.Y - u.Y, rt.Width, rt.Height), PixelFormat.Format32bppArgb))
+                            { GameMarks.Find(b, s, h, v); foreach (float[] m in h) { m[0] += rt.X; m[1] += rt.Y; res.H.Add(m); } }
+                        h.Clear(); v.Clear();
+                        if (rr.Width > 0) using (Bitmap b = big.Clone(new Rectangle(rr.X - u.X, rr.Y - u.Y, rr.Width, rr.Height), PixelFormat.Format32bppArgb))
+                            { GameMarks.Find(b, s, h, v); foreach (float[] m in v) { m[0] += rr.X; m[1] += rr.Y; res.V.Add(m); } }
+                        if (rn.Width > 0) using (Bitmap b = big.Clone(new Rectangle(rn.X - u.X, rn.Y - u.Y, rn.Width, rn.Height), PixelFormat.Format32bppArgb))
+                            { float fx, fy; if (NoseReader.Find(b, s, out fx, out fy)) { res.NoseOk = true; res.NX = rn.X + fx; res.NY = rn.Y + fy; } }
+                        if (rc.Width > 0) using (Bitmap b = big.Clone(new Rectangle(rc.X - u.X, rc.Y - u.Y, rc.Width, rc.Height), PixelFormat.Format32bppArgb))
+                            { double conf, wd; res.ConeA = ConeReader.Read(b, ccx - rc.X, ccy - rc.Y, cR, out conf, out wd); res.ConeConf = conf; res.ConeRead = true; }
+                        lock (mkLock) mkRes = res;
+                    }
+                }
+                catch (Exception ex) { Program.Log(ex); }
+                mkBusy = false;
+            }
+        }
+
+        // HUD 스레드에서 캡처 결과 받기: 기수·나침반은 바로 반영, 안테나 표시는 ReadMarksNow 에서
+        MkRes mkPend;
+        void ScrConsume(int now)
+        {
+            MkRes res; lock (mkLock) { res = mkRes; mkRes = null; }
+            if (res == null) return;
+            if (res.NoseOk)
+            {
+                if (now - noseAt < 400) { noseX += (res.NX - noseX) * 0.6f; noseY += (res.NY - noseY) * 0.6f; } else { noseX = res.NX; noseY = res.NY; }
+                noseAt = now;
+            }
+            if (res.ConeRead)
+            {
+                coneConf = res.ConeConf;
+                double a = res.ConeA;
+                if (!double.IsNaN(a))
+                {
+                    if (double.IsNaN(coneYaw) || now - coneAt > 600 || Math.Abs(Wrap180(a - coneYaw)) > 70) coneYaw = a;
+                    else coneYaw = Wrap180(coneYaw + Wrap180(a - coneYaw) * 0.5);
+                    coneAt = now;
+                }
+            }
+            mkPend = res;
+        }
+        static Rectangle MkBound(List<PointF> pts, int mx, int my)
+        {
+            float x0 = float.MaxValue, y0 = float.MaxValue, x1 = float.MinValue, y1 = float.MinValue;
+            foreach (PointF q in pts) { x0 = Math.Min(x0, q.X); y0 = Math.Min(y0, q.Y); x1 = Math.Max(x1, q.X); y1 = Math.Max(y1, q.Y); }
+            x0 = Math.Max(-30000, x0); y0 = Math.Max(-30000, y0); x1 = Math.Min(30000, x1); y1 = Math.Min(30000, y1);
+            return Rectangle.FromLTRB((int)x0 - mx, (int)y0 - my, (int)x1 + mx, (int)y1 + my);
+        }
+
+        // 화면 점 → 기체 기준 방위·고각 (ProjectBody 를 거꾸로: 뉴턴법)
+        bool ScreenToBody(double sx, double sy, double az0, double el0, out double az, out double el)
+        {
+            az = az0; el = el0;
+            for (int it = 0; it < 8; it++)
+            {
+                PointF p0, pa, pe; double ar;
+                if (!ProjectBody(az, el, true, out p0, out ar) || !ProjectBody(az + 0.5, el, true, out pa, out ar) || !ProjectBody(az, el + 0.5, true, out pe, out ar)) return false;
+                double j11 = (pa.X - p0.X) / 0.5, j21 = (pa.Y - p0.Y) / 0.5, j12 = (pe.X - p0.X) / 0.5, j22 = (pe.Y - p0.Y) / 0.5;
+                double det = j11 * j22 - j12 * j21; if (Math.Abs(det) < 1e-6) return false;
+                double ex = sx - p0.X, ey = sy - p0.Y;
+                double da = (j22 * ex - j12 * ey) / det, de = (-j21 * ex + j11 * ey) / det;
+                da = Math.Max(-15, Math.Min(15, da)); de = Math.Max(-15, Math.Min(15, de));
+                az += da; el += de;
+                if (Math.Abs(da) < 0.02 && Math.Abs(de) < 0.02) return true;
+            }
+            return false;
+        }
+
+        // 읽은 값을 바로 씀(다듬지 않음: 표시에 붙여 긋기). 지금 값이 2초 안에 확인됐으면 먼 값은 버림 (Su-30 의 파란 꼬리날개 등을 "|" 로 읽어 튀었음).
+        // 새 값은 세 번 연달아 1° 안으로 읽혀야 받음. 키로 옮기는 중(moving)엔 키 속도로 미리 옮겨 둔 값과 5° 안이면 바로 따라가고, 2초 막음도 없음
+        // block=false ("—"): 2초 막음 없이 새 값이 세 번 맞으면 바로 바꿈 — 눈 덮인 산의 푸른 그늘을 "—" 로 잘못 읽어 틀린 값이 계속 살아 있었음.
+        // block=true ("|"): Su-30 꼬리날개는 늘 같은 자리라 세 번 맞아 버리므로 막음 유지
+        static void MkAccept(ref double val, ref double cand, ref int candN, ref int at, double meas, int now, bool moving, bool block)
+        {
+            if (double.IsNaN(meas)) return;
+            // 레이더 키를 안 누르면 진짜 표시는 각도가 안 변함(기체에 붙음) → 0.6° 안만 이어 받음. 눈 덮인 산의 그늘은 기체가 움직이면 흘러가서 걸러짐
+            if (!double.IsNaN(val) && now - at < MkHold && Math.Abs(meas - val) < (moving ? 5 : 0.6)) { val = meas; at = now; cand = double.NaN; candN = 0; return; }
+            if (block && !moving && !double.IsNaN(val) && now - at < 2000) return;
+            if (!double.IsNaN(cand) && Math.Abs(meas - cand) < (moving ? 1.0 : 0.3)) { cand = (cand * candN + meas) / (candN + 1); candN++; if (candN >= (moving ? 3 : 4)) { val = cand; at = now; cand = double.NaN; candN = 0; } }
+            else { cand = meas; candN = 1; }
+        }
+
+        // HUD 스레드: (1) 캡처 스레드가 찾아 둔 막대를 지금 화면 모델로 각도로 바꿔 받아들이고 (2) 다음에 찍을 띠를 정해 캡처 스레드를 깨움
+        int kElAt = -100000, kAzAt = -100000;
+        void ReadMarksNow(int now, bool moving, bool marksOn)
+        {
+            try
+            {
+                Rectangle sb = Screen.PrimaryScreen.Bounds; float s = sb.Height / 1440f;
+                // 맞춰보기: 잡아 둔 표시 자리가 레이더 화면(키를 놓고 1.5초 넘게 지나 안정된 읽기)과 4.5° 넘게 다르면 버리고 레이더 화면 자리에서 다시 찾음.
+                // (2026-12-15 1분 캡처: 눈 덮인 땅의 가짜 "—" 에 -9° 로 묶여, 진짜 표시(+6°)가 찾는 띠 밖이라 계속 못 찾았고 "|" 도 같이 걸러졌음)
+                if (!moving && now - scKeyAt > 1500)
+                {
+                    if (now - kElAt < 3000 && now - mkTopAt < MkHold && Math.Abs(mkTop - (kEl + kH / 2 + MkOffE)) > 4.5)
+                    { mkTopAt = -100000; mkTopC = double.NaN; mkTopN = 0; scEl = kEl; }
+                    if (now - kAzAt < 3000 && now - mkRightAt < MkHold && Math.Abs(mkRight - (kAz + kW / 2 + MkOffA)) > 4.5)
+                    { mkRightAt = -100000; mkRightC = double.NaN; mkRightN = 0; scA0 = kAz - kW / 2; scA1 = kAz + kW / 2; }
+                }
+                double e1 = scEl + scElH / 2, e0 = scEl - scElH / 2;
+                MkRes res = mkPend; mkPend = null;
+                if (!marksOn) res = null;
+                if (res != null && res.At - scResetAt > 0 && res.At - scSizeAt > 0)
+                {
+                    double dE = mkMovE - res.MovE, dA = mkMovA - res.MovA;   // 캡처 뒤 더 옮긴 만큼
+                    // 표시에 붙여 긋기(2026-12-15 사용자 선택): 같은 캡처에서 찾은 기수 자리를 기준으로 표시 각도를 잼 → 네모 위 변·오른 변이 표시에 그대로 붙음
+                    // (예전엔 부드럽게 다듬은 기수 자리로 재서, 기동 중이면 그 차이만큼 선이 표시에서 벌어졌음)
+                    float nx0 = noseX, ny0 = noseY; int na0 = noseAt;
+                    if (res.NoseOk) { noseX = res.NX; noseY = res.NY; noseAt = now; }
+                    try {
+                    double bestE = double.NaN, bestD = 1e9;
+                    foreach (float[] m in res.H)
+                    {
+                        if (Math.Abs(m[3]) > 25) continue;
+                        double az, el; if (!ScreenToBody(m[0], m[1], (scA0 + scA1) / 2 - dA, e1 - dE, out az, out el)) continue;
+                        az += dA; el += dE;
+                        if (az < scA0 - 4 || az > scA1 + 4) continue;
+                        double dd = Math.Abs(el - (e1 + MkOffE)); if (dd > 4) continue;
+                        if (dd < bestD) { bestD = dd; bestE = el; }
+                    }
+                    MkAccept(ref mkTop, ref mkTopC, ref mkTopN, ref mkTopAt, bestE, now, moving, false);
+                    double bestA = double.NaN; bestD = 1e9;
+                    foreach (float[] m in res.V)
+                    {
+                        // "|" 는 화면에 거의 똑바로 섬. 기체 꼬리날개(Su-30 등)가 기울어진 파란 세로 막대로 잡혀 "|" 로 착각했음(2026-12-15)
+                        // → 기울기 15° 넘으면 빼고, 기수 아래쪽 기체 몸통 자리(기수 높이 아래, 좌우 340 px 안)도 뺌
+                        if (Math.Abs(m[3]) < 75) continue;
+                        if (m[1] > noseY - 40 * s && Math.Abs(m[0] - noseX) < 340 * s) continue;
+                        double az, el; if (!ScreenToBody(m[0], m[1], scA1 - dA, scEl - dE, out az, out el)) continue;
+                        az += dA; el += dE;
+                        if (el < e0 - 4 || el > e1 + 4) continue;
+                        double dd = Math.Abs(az - (scA1 + MkOffA)); if (dd > 4) continue;   // 레이더 화면이 말하는 자리에서 4° 넘게 먼 건 산 능선 같은 가짜
+                        if (dd < bestD) { bestD = dd; bestA = az; }
+                    }
+                    MkAccept(ref mkRight, ref mkRightC, ref mkRightN, ref mkRightAt, bestA, now, moving, false);   // 꼬리날개는 위에서 걸러서 막기(block) 안 씀: 가짜에 14초 묶였던 문제(2026-12-15)
+                    } finally { noseX = nx0; noseY = ny0; noseAt = na0; }
+                }
+                if (mkBusy || now - mkTryAt < 50) return;
+                // 0.5초 넘게 표시를 다시 못 봤으면 띠를 넓게 (틀린 값에 묶여 진짜 표시가 띠 밖에 있는 일 방지)
+                bool haveT = now - mkTopAt < 500 && !moving, haveR = now - mkRightAt < 500 && !moving;
+                PointF q; double ar;
+                Rectangle rt = Rectangle.Empty, rr = Rectangle.Empty;
+                List<PointF> tp = new List<PointF>();
+                for (int i = 0; i <= 12; i++) if (ProjectBody(scA0 - 2 + (scA1 - scA0 + 4) * i / 12.0, e1 + MkOffE, true, out q, out ar)) tp.Add(q);
+                if (tp.Count >= 4)
+                {
+                    Rectangle r = MkBound(tp, (int)(60 * s), (int)((haveT ? 85 : 180) * s)); r.Intersect(sb);
+                    if (r.Width > 80 * s && r.Height > 20 * s) rt = r;
+                }
+                List<PointF> rp = new List<PointF>();
+                for (int i = 0; i <= 8; i++) if (ProjectBody(scA1 + MkOffA, e1 + 2 - (e1 - e0 + 4) * i / 8.0, true, out q, out ar)) rp.Add(q);
+                if (rp.Count >= 3)
+                {
+                    Rectangle r = MkBound(rp, (int)((haveR ? 60 : 150) * s), (int)(30 * s)); r.Intersect(sb);
+                    if (r.Width > 40 * s && r.Height > 60 * s) rr = r;
+                }
+                if (!marksOn) { rt = Rectangle.Empty; rr = Rectangle.Empty; }
+                // 기수 표시: 알면 둘레 440 px, 모르면 화면 대부분
+                Rectangle rn;
+                if (now - noseAt < 400) rn = new Rectangle((int)noseX - (int)(220 * s), (int)noseY - (int)(220 * s), (int)(440 * s), (int)(440 * s));
+                else rn = new Rectangle(sb.X + sb.Width / 12, sb.Y + sb.Height / 14, sb.Width * 10 / 12, sb.Height * 12 / 14);
+                rn.Intersect(sb); if (rn.Width < 60 || rn.Height < 60) rn = Rectangle.Empty;
+                // 나침반 부채꼴: 우클릭(자유시점) 중이거나 놓은 지 1.5초 안에만 (그 밖엔 안 씀)
+                Rectangle rc = Rectangle.Empty; float ccx = 0, ccy = 0, cR = 0;
+                if (KeyDown(0x02) || now - scRmbAt < 1500)
+                {
+                    ConeReader.Geometry(sb.Width, sb.Height, out ccx, out ccy, out cR);
+                    int half = (int)Math.Ceiling(cR * 0.4f) + 2;
+                    ccx += sb.X; ccy += sb.Y;
+                    rc = new Rectangle((int)Math.Round(ccx) - half, (int)Math.Round(ccy) - half, half * 2, half * 2);
+                }
+                if (rt.Width == 0 && rr.Width == 0 && rn.Width == 0 && rc.Width == 0) return;
+                if (mkThread == null) { mkThread = new System.Threading.Thread(MkWorker); mkThread.IsBackground = true; mkThread.Name = "marks"; mkThread.Start(); }
+                lock (mkLock) { mkReqT = rt; mkReqR = rr; mkReqN = rn; mkReqC = rc; mkReqCx = ccx; mkReqCy = ccy; mkReqCR = cR; mkReqS = s; mkReqMovE = mkMovE; mkReqMovA = mkMovA; }
+                mkTryAt = now; mkBusy = true; mkGo.Set();
+            }
+            catch (Exception ex) { Program.Log(ex); }
+        }
+        void UpdateScan(HudData d, bool need)
+        {
+            ScanMode = 0;
+            int now = Environment.TickCount;
+            double dt = Math.Max(0, Math.Min(0.2, (now - scLastTick) / 1000.0)); scLastTick = now;
+            if (!need || !d.Valid) { if (!d.Valid) { kAz = double.NaN; kW = double.NaN; scReads.Clear(); scRoll = double.NaN; } return; }
+            double a0, a1, el, eh, eq; long age;
+            rwr.GetScan(out a0, out a1, out el, out eh, out eq, out age);
+            int readAt = now - (int)Math.Min(age, 100000);
+            if (age < 900 && Math.Abs(readAt - scReadAt) > 20)
+            {
+                scReadAt = readAt; scSeenAt = now;
+                scReads.Add(new double[] { (a0 + a1) / 2, a1 - a0, el, eh, eq, readAt });
+                while (scReads.Count > 30) scReads.RemoveAt(0);
+                if (double.IsNaN(kAz) && scReads.Count >= 3)
+                {
+                    // 처음: 폭은 읽은 것 중 넓은 쪽 (격자 끝이 빔 막대에 가려 짧게 읽히는 일이 있어서)
+                    double w = 0; foreach (double[] r in scReads) w = Math.Max(w, r[1]);
+                    kW = Math.Min(2 * rwr.SpanDeg, w);
+                    List<double> c = new List<double>(); foreach (double[] r in scReads) if (Math.Abs(r[1] - kW) <= 4) c.Add(r[0]);
+                    kAz = baseAz = c.Count > 0 ? Median(c) : (a0 + a1) / 2;
+                    List<double> be = new List<double>(); foreach (double[] r in scReads) if (!double.IsNaN(r[2])) be.Add(r[2]);
+                    kEl = baseEl = be.Count > 0 ? Median(be) : 0;
+                    holdAz = holdEl = 0;
+                }
+            }
+            if (double.IsNaN(kAz) || now - scSeenAt > 2500) return;   // 레이더 화면이 2.5초 넘게 안 보이면 숨김
+            // 키
+            bool sh = KeyDown(0x10);
+            int dirAz = sh ? (KeyDown(0x44) ? 1 : 0) - (KeyDown(0x41) ? 1 : 0) : 0;   // D 오른쪽, A 왼쪽
+            int dirEl = sh ? (KeyDown(0x52) ? 1 : 0) - (KeyDown(0x46) ? 1 : 0) : 0;   // R 위, F 아래
+            if (dirAz != 0 || dirEl != 0) scKeyAt = now;
+            // ` 키 = 레이더 위치 초기화 → 크로스헤어(기수 앞) 가운데로
+            if (KeyDown(0xC0)) { kAz = baseAz = 0; kEl = baseEl = 0; holdAz = holdEl = 0; scKeyAt = now; scResetAt = now; }
+            // 7 키 = 게임에서 레이더 범위 크기 바꾸기 → 다음 몇 초는 새 폭·높이를 빨리 받아들임
+            if (KeyDown(0x37) && !sh) { scSizeAt = now; scKeyAt = Math.Max(scKeyAt, now - 300); }
+            if (spanWas != rwr.SpanDeg) { spanWas = rwr.SpanDeg; scSizeAt = now; }   // 기체가 바뀜
+            if (d.VType != scVType)
+            {
+                // 다른 기체: 앞 기체의 범위 크기(위아래 높이 등)를 버리고 새로 읽음
+                if (scVType != null) { kAz = double.NaN; kW = double.NaN; kH = 30; scReads.Clear(); scSizeAt = now; }
+                scVType = d.VType;
+                if (double.IsNaN(kAz)) return;
+            }
+            kAz += dirAz * rateAz * dt; holdAz += dirAz * dt;
+            kEl += dirEl * rateEl * dt; holdEl += dirEl * dt;
+            // 키 속도를 게임 표시로도 배움: 누르기 직전 표시 각도 → 놓고 0.4초 뒤 다시 읽은 표시 각도 차이 ÷ 누른 시간
+            // (레이더 화면으로 배운 속도가 틀리면 옮기는 동안 네모가 표시를 앞지르거나 뒤처졌음)
+            if (dirEl != 0) { if (double.IsNaN(mkSlewE0) && now - mkTopAt < 1500) { mkSlewE0 = mkTop; mkHoldE = 0; } if (!double.IsNaN(mkSlewE0)) mkHoldE += dirEl * dt; }
+            if (dirAz != 0) { if (double.IsNaN(mkSlewA0) && now - mkRightAt < 1500) { mkSlewA0 = mkRight; mkHoldA = 0; } if (!double.IsNaN(mkSlewA0)) mkHoldA += dirAz * dt; }
+            if (now - scKeyAt > 400 && now - scKeyAt < 3000)
+            {
+                if (!double.IsNaN(mkSlewE0) && mkTopAt - scKeyAt > 400) { if (Math.Abs(mkHoldE) > 0.15) { double r = (mkTop - mkSlewE0) / mkHoldE; if (r > 5 && r < 300) rateEl = rateEl * 0.5 + r * 0.5; } mkSlewE0 = double.NaN; }
+                if (!double.IsNaN(mkSlewA0) && mkRightAt - scKeyAt > 400) { if (Math.Abs(mkHoldA) > 0.15) { double r = (mkRight - mkSlewA0) / mkHoldA; if (r > 5 && r < 300) rateAz = rateAz * 0.5 + r * 0.5; } mkSlewA0 = double.NaN; }
+            }
+            else if (now - scKeyAt >= 3000) { mkSlewE0 = mkSlewA0 = double.NaN; }
+            // 표시로 잡아 둔 자리도 키 속도로 같이 옮겨 두고, 옮기는 중에도 계속 읽어 바로잡음
+            mkMovA += dirAz * rateAz * dt; mkMovE += dirEl * rateEl * dt;
+            if (!double.IsNaN(mkRight)) mkRight = Math.Max(-rwr.SpanDeg + kW + MkOffA, Math.Min(rwr.SpanDeg + MkOffA + 1, mkRight + dirAz * rateAz * dt));
+            if (!double.IsNaN(mkTop)) mkTop = Math.Max(-70 + kH + MkOffE, Math.Min(70 + MkOffE, mkTop + dirEl * rateEl * dt));
+            // 화면 읽기로 바로잡기 (키를 놓고 0.6초 뒤, 그 뒤에 읽은 값만)
+            if (now - scKeyAt > 600)
+            {
+                List<double[]> ok = new List<double[]>();
+                foreach (double[] r in scReads) if (r[5] > scKeyAt + 400 && now - r[5] < 2500) ok.Add(r);
+                // 폭: 지금 폭과 다른 값이 6번 넘게 서로 맞으면 바꿈 (레이더 범위 설정을 바꾼 경우)
+                List<double> ws = new List<double>(); foreach (double[] r in ok) ws.Add(r[1]);
+                bool sizeNew = now - scSizeAt < 6000;
+                if (ws.Count >= (sizeNew ? 3 : 6))
+                {
+                    double mw = Median(new List<double>(ws)); int agree = 0; foreach (double w in ws) if (Math.Abs(w - mw) <= 3) agree++;
+                    if (agree >= ws.Count * 3 / 4 && Math.Abs(mw - kW) > 4) kW = mw;
+                }
+                // 좌우: 폭이 맞게 읽힌 값만, 4개 넘게 서로 3° 안이면
+                List<double> cs = new List<double>(); foreach (double[] r in ok) if (Math.Abs(r[1] - kW) <= 4) cs.Add(r[0]);
+                if (cs.Count >= 4)
+                {
+                    double m = Median(new List<double>(cs)); int agree = 0; foreach (double c in cs) if (Math.Abs(c - m) <= 3) agree++;
+                    if (agree >= Math.Max(3, cs.Count * 2 / 3))
+                    {
+                        if (Math.Abs(holdAz) > 0.15 && now - mkRightAt > 3000) { double r = (m - baseAz) / holdAz; if (r > 5 && r < 300) rateAz = rateAz * 0.6 + r * 0.4; }
+                        holdAz = 0; baseAz = m; kAzAt = now;
+                        if (Math.Abs(m - kAz) > 2.5) kAz = m;
+                    }
+                }
+                // 위아래: 괄호 가운데가 3번 넘게 서로 3° 안이면 그것, 아니면 "=" 이 1.5초 넘게 움직인 위아래 끝의 가운데
+                List<double> bc = new List<double>(), bh = new List<double>(), qs = new List<double>(); int q0 = int.MaxValue, q1 = int.MinValue;
+                foreach (double[] r in ok)
+                {
+                    if (!double.IsNaN(r[2])) { bc.Add(r[2]); bh.Add(r[3]); }
+                    if (!double.IsNaN(r[4])) { qs.Add(r[4]); q0 = Math.Min(q0, (int)r[5]); q1 = Math.Max(q1, (int)r[5]); }
+                }
+                double mEl = double.NaN;
+                if (bc.Count >= 3)
+                {
+                    double m = Median(new List<double>(bc)); int agree = 0; foreach (double c in bc) if (Math.Abs(c - m) <= 3) agree++;
+                    if (agree >= Math.Max(3, bc.Count * 2 / 3))
+                    {
+                        mEl = m;
+                        double mh = Median(bh); if (Math.Abs(mh - kH) > 3) kH = mh;
+                    }
+                }
+                if (double.IsNaN(mEl) && qs.Count >= 8 && q1 - q0 >= 1500)
+                {
+                    qs.Sort(); double lo = qs[1], hi = qs[qs.Count - 2];
+                    if (hi - lo <= kH + 6) mEl = (lo + hi) / 2;
+                }
+                if (!double.IsNaN(mEl))
+                {
+                    if (Math.Abs(holdEl) > 0.15 && now - mkTopAt > 3000) { double r = (mEl - baseEl) / holdEl; if (r > 5 && r < 300) rateEl = rateEl * 0.6 + r * 0.4; }
+                    holdEl = 0; baseEl = mEl; kElAt = now;
+                    if (Math.Abs(mEl - kEl) > 2.5) kEl = mEl;
+                }
+            }
+            if (double.IsNaN(kW)) kW = 70;
+            double azLim = Math.Max(0, rwr.SpanDeg - kW / 2);
+            kAz = Math.Max(-azLim, Math.Min(azLim, kAz));
+            kEl = Math.Max(-70 + kH / 2, Math.Min(70 - kH / 2, kEl));
+            scA0 = kAz - kW / 2; scA1 = kAz + kW / 2; scEl = kEl; scElH = kH;
+
+            // 기체 자세
+            double rp = PitchOf(d);
+            if (double.IsNaN(scPitch) || double.IsNaN(rp)) scPitch = rp; else scPitch += (rp - scPitch) * 0.3;
+            double roll;
+            if (!d.RawInd.TryGetValue("aviahorizon_roll", out roll) || double.IsNaN(roll)) roll = 0;
+            if (double.IsNaN(scRoll)) scRoll = roll; else scRoll = Wrap180(scRoll + Wrap180(roll - scRoll) * 0.35);   // 계기 값이 0.2초마다라 부드럽게
+            // 롤 부호 배우기: 오른쪽으로 기울면 나침반이 오른쪽(+)으로 돎
+            if (!double.IsNaN(d.Hdg))
+            {
+                if (!double.IsNaN(lastHdg) && now - lastHdgAt >= 100 && now - lastHdgAt < 1000)
+                {
+                    double rate = Wrap180(d.Hdg - lastHdg) / ((now - lastHdgAt) / 1000.0);
+                    // 정상 비행 중의 선회만 셈 (추락·실속으로 뒹굴 때 나침반이 마구 돌아 부호가 뒤집혔음, 2026-12-15)
+                    if (Math.Abs(roll) > 25 && Math.Abs(roll) < 155 && Math.Abs(rate) > 4 && Math.Abs(rate) < 35 && d.Ias > 300)
+                    {
+                        rollVote = Math.Max(-20, Math.Min(20, rollVote + Math.Sign(roll * rate)));
+                        int was = RollSign;
+                        if (rollVote >= 5) RollSign = 1; else if (rollVote <= -5) RollSign = -1;
+                        if (was != RollSign) { Cfg.RollSign = RollSign; Cfg.Save(); }
+                    }
+                }
+                if (now - lastHdgAt >= 100) { lastHdg = d.Hdg; lastHdgAt = now; }
+            }
+            // 자유시점: 나침반 시야 부채꼴로 카메라가 기수에서 돌아간 각도
+            ScrConsume(now);   // 기수·나침반·안테나 표시는 화면 읽기 스레드가 한 번에 찍어 둔 것을 받음
+            // 부채꼴 각도는 우클릭(자유시점) 중이거나 놓은 지 1.2초 안(카메라가 기수로 돌아오는 중)일 때만 씀.
+            // 그 밖에는 카메라 = 기수로 봄: 기수를 거의 수직으로 들면 나침반 부채꼴이 엉뚱하게 돌아가서(-48°, 90°) 네모가 튀었음 (2026-12-15 시험 비행)
+            if (KeyDown(0x02)) scRmbAt = now;
+            bool look = now - scRmbAt < 1200 && Math.Abs(double.IsNaN(scPitch) ? 0 : scPitch) < 65;
+            double cy = (look && now - coneAt < 500 && !double.IsNaN(coneYaw)) ? coneYaw : 0;
+            if (Math.Abs(cy) < 4) cy = 0;   // 보통 시점에서 떨지 않게
+            scCamYaw = cy;
+
+            // 게임의 안테나 표시("—", "|")가 보이면 그 각도로 네모 위 변·오른 변을 맞춤. 범위를 옮기거나(Shift+A/D/R/F, `) 크기·모드를 바꾸면(7, 2) 다시 읽음
+            if (KeyDown(0x32) && !sh) scSizeAt = now;
+            // 표시를 찾는 띠도 지금 잡아 둔 자리 둘레로 (레이더 화면 읽기와 2° 넘게 어긋나면 띠 밖이라 못 찾았음)
+            if (now - mkTopAt < MkHold) scEl = mkTop - MkOffE - scElH / 2;
+            if (now - mkRightAt < MkHold) { double w0 = scA1 - scA0; scA1 = mkRight - MkOffA; scA0 = scA1 - w0; }
+            // ` 로 가운데로 되돌리거나 크기·모드를 바꾸면(7, 2) 자리가 확 바뀌므로 잡아 둔 값을 버리고 다시 찾음. 그 밖엔 캡처 스레드가 쉬는 대로 계속 읽음
+            bool mkReset = now - scResetAt < 250 || now - scSizeAt < 400;
+            if (mkReset) { mkTopAt = mkRightAt = -100000; mkTopC = mkRightC = double.NaN; mkTopN = mkRightN = 0; }
+            ReadMarksNow(now, now - scKeyAt < 600, !mkReset);
+            if (now - mkTopAt < MkHold) scEl = mkTop - MkOffE - scElH / 2;
+            if (now - mkRightAt < MkHold) { double w = scA1 - scA0; scA1 = mkRight - MkOffA; scA0 = scA1 - w; }
+
+            double e0 = scEl - scElH / 2, e1 = scEl + scElH / 2;
+            // 범위가 화면보다 넓으면(유로파이터 180° 등) 양 끝이 기체 옆·뒤라 화면에 못 찍혀서 네모를 통째로 안 그렸음(2026-12-15).
+            // → 그릴 때만 좌우를 ±80° 안으로 자르고(잘린 끝은 화면 밖이라 안 보임), 넓으면 점을 촘촘히 찍어 위·아래 변 곡선이 맞게 함
+            double dA0 = Math.Max(scA0, -80), dA1 = Math.Min(scA1, 80);
+            if (dA1 - dA0 < 4) { dA0 = scA0; dA1 = scA1; }
+            int N = Math.Max(12, (int)Math.Ceiling((dA1 - dA0) / 3));
+            List<PointF> pts = new List<PointF>(4 * N);
+            bool all = true;
+            for (int side = 0; side < 4 && all; side++)
+                for (int i = 0; i < N; i++)
+                {
+                    double t = (double)i / N, az, ee;
+                    if (side == 0) { az = dA0 + (dA1 - dA0) * t; ee = e1; }        // 위 변 (왼→오)
+                    else if (side == 1) { az = dA1; ee = e1 - (e1 - e0) * t; }       // 오른 변 (위→아래)
+                    else if (side == 2) { az = dA1 - (dA1 - dA0) * t; ee = e0; }   // 아래 변 (오→왼)
+                    else { az = dA0; ee = e0 + (e1 - e0) * t; }                      // 왼 변 (아래→위)
+                    PointF q; double ar;
+                    if (!ProjectBody(az, ee, true, out q, out ar)) { all = false; break; }
+                    pts.Add(q);
+                }
+            Rectangle sb = Screen.PrimaryScreen.Bounds;
+            // 락온하면 게임의 — | 표시가 사라짐 → 그땐 네모·화살표 둘 다 안 그림 (2026-12-15 사용자 요청)
+            if (now - lockSeen < 1500 && !double.IsNaN(lockKm) && now - mkTopAt > 400 && now - mkRightAt > 400) return;
+            if (all)
+            {
+                float x0 = float.MaxValue, y0 = float.MaxValue, x1 = float.MinValue, y1 = float.MinValue;
+                foreach (PointF q in pts) { x0 = Math.Min(x0, q.X); y0 = Math.Min(y0, q.Y); x1 = Math.Max(x1, q.X); y1 = Math.Max(y1, q.Y); }
+                RectangleF bb = RectangleF.FromLTRB(x0, y0, x1, y1);
+                if (bb.IntersectsWith(new RectangleF(sb.X + 40, sb.Y + 40, sb.Width - 80, sb.Height - 80)))
+                {
+                    // 창은 주 모니터 안으로만 (밖으로 나가면 옆 모니터에 그려짐). 선은 창 밖으로 나가도 잘려서 안 보임
+                    RectangleF clip = new RectangleF(sb.X + 10, sb.Y + 10, sb.Width - 20, sb.Height - 20);
+                    for (int i = 0; i < pts.Count; i++) pts[i] = new PointF(Math.Max(-20000, Math.Min(20000, pts[i].X)), Math.Max(-20000, Math.Min(20000, pts[i].Y)));
+                    bb.Intersect(clip);
+                    ScanPts = pts.ToArray(); ScanBox = bb; ScanMode = 1;
+                    return;
+                }
+            }
+            PointF cp; double arw;
+            ProjectBody((scA0 + scA1) / 2, scEl, false, out cp, out arw);
+            ScanPt = cp; ScanArrow = arw; ScanMode = 2;
+        }
+
+        // 기체 기준 방향(레이더 방위·고각, 도)을 화면 점으로. 기수 = 3인칭 조준점, 기체 롤만큼 돌리고, 자유시점이면 카메라가 돈 만큼 옮김.
+        // raw = true: 화면 밖이어도 그대로 (카메라 뒤면 false). raw = false: 화면 밖이면 가장자리 점 + arrow 방향, false
+        bool ProjectBody(double relAz, double elev, bool raw, out PointF pt, out double arrow)
+        {
+            pt = PointF.Empty; arrow = 0;
+            Rectangle b = Screen.PrimaryScreen.Bounds;
+            float W = b.Width, H = b.Height;
+            // 기수 표시를 못 찾을 때의 기수 자리: 수평 비행에서 잰 기수 표시 자리(화면 가운데에서 112 px 위, 2560x1440)
+            float ox = b.X + W / 2f, oy = b.Y + H / 2f - 112f * H / 1440f;
+            double f = (W / 2.0) / Math.Tan(Cfg.CamFov / 2.0 * Math.PI / 180);
+            double a = relAz * Math.PI / 180, e = elev * Math.PI / 180;
+            double x = Math.Cos(e) * Math.Sin(a), y = Math.Cos(e) * Math.Cos(a), z = Math.Sin(e);   // 오른쪽, 앞, 위 (기체 기준)
+            if (RollSign == 0) RollSign = Cfg.RollSign;
+            // 레이더 탐색 범위는 롤 안정화: 기체를 45°, 90° 기울여도 게임의 "—" "|" 표시는 수평 그대로였음 (2026-12-15 Su-30MK2, F-15EX).
+            // 예전엔 롤만큼 네모를 돌려서 "|" 가 선 왼쪽·오른쪽을 오갔음 → 돌리지 않음
+            double r = 0;
+            double vx = x * Math.Cos(r) + z * Math.Sin(r), vy = -x * Math.Sin(r) + z * Math.Cos(r), vz = y;
+            double P = (double.IsNaN(scPitch) ? 0 : scPitch) * Math.PI / 180;
+            if (Environment.TickCount - noseAt < 700 && Math.Abs(P) < 75 * Math.PI / 180)
+            {
+                // 화면의 기수 표시 = 기체 앞쪽이 화면에 찍히는 곳. 그것으로 카메라가 기수에서 좌우(al)·위아래(Pc) 얼마나 돌았는지 풂 (카메라는 수평 유지)
+                double cxs = b.X + W / 2.0, cys = b.Y + H / 2.0;
+                double nx = (noseX - cxs) / f, ny = -(noseY - cys) / f, nn = Math.Sqrt(nx * nx + ny * ny + 1);
+                nx /= nn; ny /= nn; double nz = 1 / nn;
+                double sa = Math.Max(-1, Math.Min(1, -nx / Math.Cos(P))), al = Math.Asin(sa);
+                double fw = Math.Cos(P) * Math.Cos(al), Pc = Math.Atan2(Math.Sin(P), fw) - Math.Atan2(ny, nz);
+                double wy = vz * Math.Cos(P) - vy * Math.Sin(P), wz = vz * Math.Sin(P) + vy * Math.Cos(P), wx = vx;
+                double x1 = wx * Math.Cos(al) - wy * Math.Sin(al), y1 = wx * Math.Sin(al) + wy * Math.Cos(al);
+                vx = x1; vy = -y1 * Math.Sin(Pc) + wz * Math.Cos(Pc); vz = y1 * Math.Cos(Pc) + wz * Math.Sin(Pc);
+                ox = (float)cxs; oy = (float)cys;
+            }
+            else if (scCamYaw != 0)
+            {
+                // 카메라가 기수에서 위아래로는 같고 좌우로 scCamYaw 만큼 돈 것으로 봄 (피치를 넣었다 빼서 수평 기준으로 돌림)
+                double p = (double.IsNaN(scPitch) ? 0 : scPitch) * Math.PI / 180, cy = scCamYaw * Math.PI / 180;
+                double wy = vz * Math.Cos(p) - vy * Math.Sin(p), wz = vz * Math.Sin(p) + vy * Math.Cos(p), wx = vx;   // 세계(수평) 기준: 앞, 위
+                double x1 = wx * Math.Cos(cy) - wy * Math.Sin(cy), y1 = wx * Math.Sin(cy) + wy * Math.Cos(cy);
+                vx = x1; vy = -y1 * Math.Sin(p) + wz * Math.Cos(p); vz = y1 * Math.Cos(p) + wz * Math.Sin(p);
+            }
+            if (raw)
+            {
+                if (vz <= 0.05) return false;
+                pt = new PointF((float)(ox + f * vx / vz), (float)(oy - f * vy / vz));
+                return true;
+            }
+            const float M = 70;
+            if (vz > 0.05)
+            {
+                float sx = (float)(ox + f * vx / vz), sy = (float)(oy - f * vy / vz);
+                if (sx > b.Left + M && sx < b.Right - M && sy > b.Top + M && sy < b.Bottom - M) { pt = new PointF(sx, sy); return true; }
+            }
+            double ux = vx, uy = -vy;
+            if (vz <= 0.05) { ux = vx >= 0 ? 1 : -1; uy = -vy; }
+            double len = Math.Sqrt(ux * ux + uy * uy);
+            if (len < 1e-6) { ux = 1; uy = 0; len = 1; }
+            ux /= len; uy /= len;
+            double tx = Math.Abs(ux) > 1e-6 ? (W / 2 - M) / Math.Abs(ux) : double.MaxValue;
+            double ty = Math.Abs(uy) > 1e-6 ? (H / 2 - M) / Math.Abs(uy) : double.MaxValue;
+            double tt = Math.Min(tx, ty);
+            pt = new PointF((float)(b.X + W / 2f + ux * tt), (float)(b.Y + H / 2f + uy * tt));
+            arrow = Math.Atan2(uy, ux);
+            return false;
+        }
+
+        // 그림을 다시 그려야 하는지 판단용 (모양이 6 px 넘게 바뀌거나 모드가 바뀔 때)
+        int scKeyOp = -1;
+        string ScanKey()
+        {
+            if (ScanMode == 0) return "0";
+            if (ScanMode == 1 && Cfg.Opacity != scKeyOp) { scKeyOp = Cfg.Opacity; return "op" + Cfg.Opacity; }   // 전체 투명도를 바꾸면 바로 다시 그림
+            if (ScanMode == 2) return "2," + (int)(ScanArrow * 20);
+            StringBuilder sb = new StringBuilder("1");
+            for (int i = 0; i < ScanPts.Length; i += 3) sb.Append(',').Append((int)((ScanPts[i].X - ScanBox.X) / 6)).Append('.').Append((int)((ScanPts[i].Y - ScanBox.Y) / 6));
+            return sb.ToString();
         }
 
         // 노치 기준 적: 노치 거리 안의 적 중 12시(기수 앞)에 가장 가까운 적
@@ -4229,7 +6737,7 @@ namespace WtHud
         public void ControlHidden()
         {
             PreviewOn = false;
-            tray.ShowBalloonTip(3000, "WT HUD", "HUD는 계속 켜져 있습니다.\n작업 표시줄 HUD 아이콘을 더블클릭하면 설정 창이 다시 열립니다.", ToolTipIcon.Info);
+            tray.ShowBalloonTip(3000, "WT HUD", Lang.T("HUD는 계속 켜져 있습니다.\n작업 표시줄 HUD 아이콘을 더블클릭하면 설정 창이 다시 열립니다."), ToolTipIcon.Info);
         }
 
         public void ResetLayout()
@@ -4247,6 +6755,7 @@ namespace WtHud
             Func<int, int> K = delegate (int v) { return (int)Math.Round(v * ResK); };   // 1440p 기준 px → 지금 화면 px
             switch (it.Key)
             {
+                case "chattr": return new Point(b.X + K(14) - 8, b.Y + K(1188) - 8);   // 게임 채팅창(2560x1440 에서 x 14~662, y 1188~1398)을 그대로 덮음 (창 안쪽 여백 8)
                 case "hdg": return new Point(cx - K(178), b.Y + K(70));
                 case "spd": return new Point(cx - K(470), cy - K(150));
                 case "alt": return new Point(cx + K(330), cy - K(150));
@@ -4515,7 +7024,11 @@ namespace WtHud
             bool pulling = d.G > 4.5, calm = d.G < 3;
             if (!pulling && !calm) return;
             gSampT = tk;
-            double br = GameBrightness();
+            // 밝기 읽기(캡처 4번, 게임 중 한 번에 40~50 ms)는 뒤에서 하고, 새로 읽힌 값만 씀 (예전엔 HUD 스레드가 0.12초마다 약 0.16초씩 멈췄음)
+            if (!brBusy) { brBusy = true; System.Threading.ThreadPool.QueueUserWorkItem(delegate { double v = double.NaN; try { v = GameBrightness(); } catch { } lock (brLk) { brVal = v; brValAt = Environment.TickCount; } brBusy = false; }); }
+            double br; int bAt; lock (brLk) { br = brVal; bAt = brValAt; }
+            if (bAt == brUsedAt || tk - bAt > 500) return;
+            brUsedAt = bAt;
             if (double.IsNaN(br)) return;
             if (calm) { gBright = double.IsNaN(gBright) ? br : gBright * 0.8 + br * 0.2; return; }
             if (double.IsNaN(gBright) || gBright < 40 || tk - gLearnT < 15000 || gEp == null) return;
@@ -4528,6 +7041,7 @@ namespace WtHud
                 gRaw = 100; GLoad = 100;
             }
         }        IntPtr brHwnd; int brLook;
+        volatile bool brBusy; double brVal = double.NaN; int brValAt = -100000, brUsedAt = -100000; readonly object brLk = new object();
         double GameBrightness()
         {
             try
@@ -4565,8 +7079,8 @@ namespace WtHud
         public static double FuelStart;   // 출격할 때 실은 연료 (kg)
         public static readonly Color FoeBaseColor = Color.FromArgb(220, 110, 255);   // 적 기지 = 보라
         // 기체마다 플랩 단계가 다름 (전투 플랩이 없는 기체 등) → 설정 > 기타 > 플랩 단계에서 기체별로 고름
-        public static readonly string[][] FlapSets = { new string[] { "접힘", "전투", "이륙", "착륙" }, new string[] { "접힘", "전투", "이륙" }, new string[] { "접힘", "이륙", "착륙" }, new string[] { "접힘", "이륙" } };
-        public static readonly string[] FlapSetNames = { "접힘 · 전투 · 이륙 · 착륙", "접힘 · 전투 · 이륙", "접힘 · 이륙 · 착륙", "접힘 · 이륙" };
+        public static readonly string[][] FlapSets = { new string[] { Lang.T("접힘"), Lang.T("전투"), Lang.T("이륙"), Lang.T("착륙") }, new string[] { Lang.T("접힘"), Lang.T("전투"), Lang.T("이륙") }, new string[] { Lang.T("접힘"), Lang.T("이륙"), Lang.T("착륙") }, new string[] { Lang.T("접힘"), Lang.T("이륙") } };
+        public static readonly string[] FlapSetNames = { Lang.T("접힘 · 전투 · 이륙 · 착륙"), Lang.T("접힘 · 전투 · 이륙"), Lang.T("접힘 · 이륙 · 착륙"), Lang.T("접힘 · 이륙") };
         public static string[] FlapSeq = FlapSets[0];
         // 직접 고른 값이 없으면 기체 자료로 자동: 전투 플랩이 있으면 접힘·전투·이륙, 없으면 접힘·이륙
         public int FlapModeOf(string vt) { int m; return !string.IsNullOrEmpty(vt) && Cfg.FlapModes.TryGetValue(vt, out m) ? m : AutoFlapMode(vt); }
@@ -4575,6 +7089,7 @@ namespace WtHud
         {
             int m;
             if (string.IsNullOrEmpty(id)) return 0;
+            if (id.StartsWith("f_35", StringComparison.OrdinalIgnoreCase)) return 3;   // F-35 는 접힘 · 이륙 2단계뿐 (2026-12-20 사용자 확인, 나라별 F-35 모두)
             lock (autoFlap) { if (autoFlap.TryGetValue(id, out m)) return m; }
             m = 0;   // 자료에 없으면 4단계 전부
             try
@@ -4622,7 +7137,7 @@ namespace WtHud
                 Thread.Sleep(4);
             }
         }
-        int flapZeroSince, flapOnSince;
+        int flapZeroSince, flapOnSince; double lastFuelKg = double.NaN;
         void UpdateAoaLim(HudData d, int fg)
         {
             wAoa = Cfg.AoaLimKey; wFlap = Cfg.FlapsKey; wAb = Cfg.AirbrakeKey;
@@ -4630,6 +7145,13 @@ namespace WtHud
             if (d.Valid && !aoaWasValid) { aoaLimOn = Cfg.AoaLimStartOn; FlapStage = 0; AbOn = 0; FuelStart = 0; }   // 새로 출격하면 처음 상태로
             // 연료 게이지 기준: 출격할 때 실은 양. 비행장에서 다시 채우면 그만큼 올림
             if (d.Valid && !double.IsNaN(d.Fuel) && d.Fuel > FuelStart) FuelStart = d.Fuel;
+            // 비행장에서 재정비(연료가 다시 차오름)하면 게임 플랩이 접힘으로 돌아감 → HUD 도 접힘으로 (2026-12-18 사용자: 재정비 후 이륙인데 HUD 가 "이륙"으로 남아 있었음)
+            if (d.Valid && !double.IsNaN(d.Fuel))
+            {
+                if (!double.IsNaN(lastFuelKg) && d.Fuel > lastFuelKg + 20 && !double.IsNaN(d.Ias) && d.Ias < 80) FlapStage = 0;
+                lastFuelKg = d.Fuel;
+            }
+            else if (!d.Valid) lastFuelKg = double.NaN;
             aoaWasValid = d.Valid;
             bool live = d.Valid && fg == 1;
             int na = Interlocked.Exchange(ref kAoa, 0), nf = Interlocked.Exchange(ref kFlap, 0), nb = Interlocked.Exchange(ref kAb, 0);
@@ -4637,13 +7159,16 @@ namespace WtHud
             // 에어브레이크: 게임이 실제 위치(airbrake, %)를 주므로 그 값을 그대로 씀 (키 세기는 어긋날 수 있음)
             double abp;
             if (d.Valid && d.Raw.TryGetValue("airbrake, %", out abp) && !double.IsNaN(abp)) AbOn = abp > 0.5 ? 1 : 0;
-            // 플랩: 빠를 때는 게임이 플랩을 올려 버려서 실제 값으로 단계를 알 수 없음.
-            // 느릴 때(250 km/h 미만)만 실제 값으로 맞춤: 1초 동안 0 % → 접힘, 1초 동안 펼쳐져 있는데 접힘으로 알고 있으면 첫 단계로
+            // 플랩: 게임은 레버 단계를 안 주고 실제 펼쳐진 정도(flaps, %)만 줌.
+            // 0 % 가 이어지면 접힘(느릴 때 1초·빠를 때 2초), 느릴 때 1초 동안 펼쳐져 있는데 접힘으로 알고 있으면 첫 단계로
             double fp; int now = Environment.TickCount;
-            if (d.Valid && d.Ias < 250 && d.Raw.TryGetValue("flaps, %", out fp) && !double.IsNaN(fp))
+            // 2026-12-18 사용자: 이륙하면 게임이 플랩을 저절로 접는데 HUD 는 계속 펼침으로 나옴 → 빠를 때도 실제로 0 % 가 2초 이어지면 접힘으로 (느릴 때는 1초)
+            if (d.Valid && d.Raw.TryGetValue("flaps, %", out fp) && !double.IsNaN(fp))
             {
-                if (fp <= 0.5) { flapOnSince = 0; if (flapZeroSince == 0) flapZeroSince = now; else if (now - flapZeroSince > 1000) FlapStage = 0; }
-                else { flapZeroSince = 0; if (flapOnSince == 0) flapOnSince = now; else if (now - flapOnSince > 1000 && FlapStage == 0) FlapStage = 1; }
+                bool slow = d.Ias < 250;
+                if (fp <= 0.5) { flapOnSince = 0; if (flapZeroSince == 0) flapZeroSince = now; else if (now - flapZeroSince > (slow ? 1000 : 2000)) FlapStage = 0; }
+                else if (slow) { flapZeroSince = 0; if (flapOnSince == 0) flapOnSince = now; else if (now - flapOnSince > 1000 && FlapStage == 0) FlapStage = 1; }
+                else { flapZeroSince = 0; flapOnSince = 0; }   // 빠를 때 펼쳐진 값은 자동 기동 플랩일 수 있어 단계로 안 씀
             }
             else { flapZeroSince = 0; flapOnSince = 0; }
             AoaLimState = Cfg.AoaLimKey == Keys.None ? double.NaN : aoaLimOn ? 1 : 0;
@@ -4717,6 +7242,18 @@ namespace WtHud
 
                 int sq; bool rok; List<double[]> rd = rwr.GetRadar(out sq, out rok);
                 sb.Append(" scope=").Append(rok ? 1 : 0).Append("/").Append(rd.Count);
+                {
+                    double sa0, sa1, sel, seh; long sage; rwr.GetScan(out sa0, out sa1, out sel, out seh, out sage);
+                    sb.Append(" scan=").Append(ScanMode).Append(":").Append(Math.Round(sa0)).Append("~").Append(Math.Round(sa1)).Append("/").Append(double.IsNaN(sel) ? "-" : Math.Round(sel).ToString(CultureInfo.InvariantCulture))
+                      .Append("h").Append(double.IsNaN(seh) ? "-" : Math.Round(seh).ToString(CultureInfo.InvariantCulture)).Append("@").Append(Math.Min(9999, sage))
+                      .Append(" sbox=").Append((int)ScanBox.X).Append(",").Append((int)ScanBox.Y).Append(",").Append((int)ScanBox.Width).Append("x").Append((int)ScanBox.Height).Append(" sp=").Append(double.IsNaN(scPitch) ? "-" : Math.Round(scPitch, 1).ToString(CultureInfo.InvariantCulture))
+                      .Append(" k=").Append(double.IsNaN(kAz) ? "-" : Math.Round(kAz).ToString(CultureInfo.InvariantCulture) + "/" + Math.Round(kEl).ToString(CultureInfo.InvariantCulture)).Append(" rate=").Append(Math.Round(rateAz)).Append("/").Append(Math.Round(rateEl)).Append(" roll=").Append(double.IsNaN(scRoll) ? "-" : Math.Round(scRoll).ToString(CultureInfo.InvariantCulture)).Append("s").Append(RollSign).Append("v").Append(rollVote).Append(" cy=").Append(Math.Round(scCamYaw)).Append("c").Append(Math.Round(coneConf)).Append(" nose=").Append(Environment.TickCount - noseAt < 400 ? Math.Round(noseX) + "," + Math.Round(noseY) : "-")
+                      .Append(" mk=").Append(Environment.TickCount - mkTopAt < MkHold ? Math.Round(mkTop, 1).ToString(CultureInfo.InvariantCulture) : "-").Append("/").Append(Environment.TickCount - mkRightAt < MkHold ? Math.Round(mkRight, 1).ToString(CultureInfo.InvariantCulture) : "-");
+                }
+                sb.Append(" cells=");
+                foreach (KeyValuePair<long, int> kv in enemyCells) sb.Append((char)(65 + (int)(kv.Key & 0xffffffff))).Append((int)(kv.Key >> 32) + 1).Append("/").Append((Environment.TickCount - kv.Value) / 1000).Append(" ");
+                sb.Append("new=").Append(CellNew).Append(" mfit=").Append(MapDbg);
+                CellNew = "";
                 sb.Append(" MSL[");
                 for (int i = 0; i < d.Missiles.Count; i++) sb.Append(Math.Round(d.Missiles[i])).Append("/").Append(Math.Round(d.MissileR[i], 2)).Append("/").Append(Math.Round(d.MissileAge[i], 1)).Append(" ");
                 sb.Append("] RAD[");
@@ -4727,9 +7264,10 @@ namespace WtHud
             catch { }
         }
         public double CurVneKmh, CurVneMach;
+        public double CurWarnKmh, CurCritKmh;   // 지금 기체의 경고 시작 속도 / 빠른 깜빡임 시작 속도
 
         // ---- 기체별 최대 속도 표 ----
-        public class VneRow { public string Id, Name; public double Kmh, Mach; }
+        public class VneRow { public string Id, Name; public double Kmh, Mach, Warn; }   // Warn = 이 기체만 따로 경고 시작 속도 (0 = 공통 설정)
         readonly Dictionary<string, VneRow> vne = new Dictionary<string, VneRow>();
         readonly List<string> vneOrder = new List<string>();
         static string VnePath { get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "기체별_최대속도.csv"); } }
@@ -4762,11 +7300,27 @@ namespace WtHud
                     double x;
                     v.Kmh = double.TryParse(p[2], NumberStyles.Float, CultureInfo.InvariantCulture, out x) ? x : 0;
                     v.Mach = 0; // 마하는 쓰지 않음 (사용자: 필요없음)
+                    v.Warn = p.Count > 3 && double.TryParse(p[3], NumberStyles.Float, CultureInfo.InvariantCulture, out x) ? x : 0;   // 4번째 칸: 경고 시작 속도
                     if (!vne.ContainsKey(v.Id)) vneOrder.Add(v.Id);
                     vne[v.Id] = v;
                 }
             }
             catch (Exception ex) { Program.Log(ex); }
+        }
+
+        // 기체 ID 로 찾기. 정확히 같은 줄이 없으면 "f_35*" 처럼 * 로 끝나는 줄이 앞부분과 맞는지 봄 (나라마다 ID 가 다른 같은 기체: 미국·이탈리아·일본·이스라엘 F-35 등)
+        VneRow FindVne(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return null;
+            VneRow v;
+            if (vne.TryGetValue(id, out v)) return v;
+            VneRow best = null; int bl = -1;
+            foreach (KeyValuePair<string, VneRow> kv in vne)
+            {
+                string k = kv.Key;
+                if (k.EndsWith("*") && k.Length - 1 > bl && id.StartsWith(k.Substring(0, k.Length - 1), StringComparison.OrdinalIgnoreCase)) { best = kv.Value; bl = k.Length - 1; }
+            }
+            return best;
         }
 
         public List<KeyValuePair<string, VneRow>> VneRows()
@@ -4780,10 +7334,14 @@ namespace WtHud
         {
             try
             {
-                StringBuilder sb = new StringBuilder("기체ID,이름,기체파괴속도_kmh\r\n");
+                StringBuilder sb = new StringBuilder("기체ID,이름,기체파괴속도_kmh,경고시작_kmh\r\n");
                 foreach (VneRow v in rows)
+                {
+                    VneRow old; double w = v.Warn > 0 ? v.Warn : vne.TryGetValue(v.Id, out old) ? old.Warn : 0;   // 표 창에는 경고 칸이 없어서 원래 값을 지킴
                     sb.Append(v.Id).Append(",\"").Append((v.Name ?? "").Replace("\"", "")).Append("\",")
-                      .Append(v.Kmh > 0 ? v.Kmh.ToString(CultureInfo.InvariantCulture) : "").Append("\r\n");
+                      .Append(v.Kmh > 0 ? v.Kmh.ToString(CultureInfo.InvariantCulture) : "")
+                      .Append(w > 0 ? "," + w.ToString(CultureInfo.InvariantCulture) : "").Append("\r\n");
+                }
                 File.WriteAllText(VnePath, sb.ToString(), new UTF8Encoding(true));
             }
             catch (Exception ex) { Program.Log(ex); }
@@ -4804,7 +7362,8 @@ namespace WtHud
         bool GameOverlayOpen(HudData d)
         {
             if (!Cfg.HideOnMap || !d.Valid || fgKind != 1) { menuSince = 0; return false; }
-            if (GameMenuOpen()) { if (menuSince == 0) menuSince = Environment.TickCount; }
+            // Alt 를 누르고 있으면 게임이 마우스 커서를 보여 줄 뿐 메뉴가 아님 → 숨기지 않음 (채팅 번역 칸 Alt+휠 쓰다 HUD 가 통째로 사라졌음, 2026-12-16)
+            if (GameMenuOpen() && !KeyDown(0x12)) { if (menuSince == 0) menuSince = Environment.TickCount; }
             else menuSince = 0;
             bool menu = menuSince != 0 && Environment.TickCount - menuSince >= 250;
             return menu || KeyDown(0x4D) || KeyDown(0x09);
@@ -4820,7 +7379,7 @@ namespace WtHud
             bool wide = N.GetClipCursor(out r) && (r.R - r.L) > 50 && (r.B - r.T) > 50;
             return shown && wide;
         }
-        bool ovsScreen;
+        volatile bool ovsScreen, ovsBusy;
         int mapClosedAt = Environment.TickCount - 10000;
 
         // 게임 왼쪽 위 비행 정보에서 지시속도·속도 줄이 빨간 글자로 바뀌었는지 (게임의 과속 경고)
@@ -4877,9 +7436,13 @@ namespace WtHud
             return sb.ToString() + ps.ToString();
         }
 
+        public const double EnemyBlinkKm = 10;
         static string EnemySig(HudData d)
         {
             StringBuilder sb = new StringBuilder();
+            foreach (KeyValuePair<double, double> e in d.Enemies) if (e.Value < EnemyBlinkKm) { sb.Append(BlinkOn ? "|B1" : "|B0"); break; }
+            foreach (KeyValuePair<double, double> e in d.EnemyAi)
+                sb.Append("|I").Append(Math.Round(e.Key).ToString(CultureInfo.InvariantCulture)).Append(',').Append(Math.Round(e.Value, 1).ToString(CultureInfo.InvariantCulture));   // 10 km 안 적 깜빡임 → 다시 그리기
             foreach (KeyValuePair<double, double> e in d.Enemies)
                 sb.Append('|').Append(Math.Round(e.Key).ToString(CultureInfo.InvariantCulture)).Append(',').Append(Math.Round(e.Value, 1).ToString(CultureInfo.InvariantCulture));
             return sb.ToString();
@@ -5202,40 +7765,57 @@ namespace WtHud
                 UpdateAoaLim(d, fgKind);
                 UpdateGLoad(d);
                 FuelShort = d.Valid && !double.IsNaN(d.RangeKm) && !double.IsNaN(d.HomeKm) && d.RangeKm < d.HomeKm;
-                rwr.Active = (copyOn || Cfg.RadarTrack) && d.Valid && fgKind == 1;
+                if (scanItem == null) scanItem = FindItem("twsbox");
+                bool scanNeed = d.Valid && fgKind == 1 && scanItem != null && scanItem.Cfg.Visible;
+                rwr.ScanOn = scanNeed;
+                rwr.Active = (copyOn || Cfg.RadarTrack || scanNeed) && d.Valid && fgKind == 1;
                 rwr.MirrorOn = copyOn; rwr.MirrorAlpha = 100; rwr.MirrorScale = 1f; rwr.NeedFind = NotchWanted();
                 if (!string.IsNullOrEmpty(d.VType)) LastVType = d.VType;
                 FlapSeq = FlapSets[FlapModeOf(LastVType)];
                 if (FlapStage >= FlapSeq.Length) FlapStage = 0;
-                rwr.RadarOn = Cfg.RadarTrack; rwr.RangeKm = Cfg.RadarRangeKm; rwr.DebugSave = false;
+                rwr.RadarOn = Cfg.RadarTrack || scanNeed; rwr.RangeKm = Cfg.RadarRangeKm; rwr.DebugSave = false;
+                {
+                    // 레이더 화면 숫자로 읽은 좌우 범위를 기체별로 기억 (설정창에서 고른 값보다 화면이 맞음)
+                    float sr = rwr.GetSpanRead();
+                    if (!float.IsNaN(sr) && !string.IsNullOrEmpty(LastVType) && Math.Abs(Cfg.SpanFor(LastVType) - sr) > 0.1f) { Cfg.RadarSpan[LastVType] = sr; Cfg.Save(); }
+                }
                 rwr.SpanDeg = Cfg.SpanFor(LastVType);
                 UpdateRadar(d);
                 SmoothMissiles(d, NotchWanted());
                 notchMsl = new List<double>(d.Missiles);
                 d.RwrPlanes = SmoothPlanes(Cfg.RwrPlanes ? rwr.GetPlanes() : new List<double>());
                 notchEn = d.Enemies;
-                if (!Cfg.MapEnemies) d.Enemies = new List<KeyValuePair<double, double>>();
+                if (!Cfg.MapEnemies) { d.Enemies = new List<KeyValuePair<double, double>>(); d.EnemyAi = new List<KeyValuePair<double, double>>(); }
                 // 지도(M)·점수판(Tab)이 열려 있거나 닫힌 지 0.8초 안이면 화면 검사 안 함 (지도의 빨간 표시를 과속 글자로 착각)
                 bool mapKey = fgKind == 1 && (KeyDown(0x4D) || KeyDown(0x09));
                 if (mapKey) mapClosedAt = Environment.TickCount;
                 if (mapKey || Environment.TickCount - mapClosedAt < 800) ovsScreen = false;
-                else if (tick % 5 == 0) ovsScreen = d.Valid && fgKind == 1 && GameSpeedRed();
-                VneRow vr;
-                if (!string.IsNullOrEmpty(d.VType) && vne.TryGetValue(d.VType, out vr)) { CurVneKmh = vr.Kmh; CurVneMach = vr.Mach; }
+                else if (tick % 5 == 0)
+                {
+                    // 화면 캡처는 게임 중 한 번에 40~50 ms 라 HUD 스레드에서 하지 않고 뒤에서 (2026-12-15)
+                    if (!(d.Valid && fgKind == 1)) ovsScreen = false;
+                    else if (!ovsBusy) { ovsBusy = true; System.Threading.ThreadPool.QueueUserWorkItem(delegate { try { bool v = GameSpeedRed(); if (Environment.TickCount - mapClosedAt >= 800) ovsScreen = v; } catch { } ovsBusy = false; }); }
+                }
+                VneRow vr = FindVne(d.VType);
+                if (vr != null) { CurVneKmh = vr.Kmh; CurVneMach = vr.Mach; }
                 else { CurVneKmh = string.IsNullOrEmpty(d.VType) ? 0 : FallbackVne(d.VType); CurVneMach = 0; }
                 if (!d.Valid && (editing || Previewing)) { CurVneKmh = 1550; CurVneMach = 2.13; }
                 // 부러지는 속도의 94%(= 게임 속도 경고가 뜨는 속도쯤)부터 경고
-                bool nearVne = CurVneKmh > 0 && d.Ias >= CurVneKmh - Cfg.OvsWarnKmh;   // 부서지기 N km/h 전부터 (기본 250)
+                // 기체별 경고 시작 속도가 있으면 그것(예: F-35A 1400, 부서짐 1500), 없으면 공통 설정(부서지기 N km/h 전)
+                double rowWarn = (vr != null && vr.Warn > 0 && vr.Warn < CurVneKmh) ? vr.Warn : 0;
+                CurWarnKmh = rowWarn > 0 ? rowWarn : CurVneKmh - Cfg.OvsWarnKmh;
+                CurCritKmh = rowWarn > 0 ? CurVneKmh - Math.Min(Cfg.OvsCritKmh, (CurVneKmh - rowWarn) / 2) : CurVneKmh - Cfg.OvsCritKmh;
+                bool nearVne = CurVneKmh > 0 && d.Ias >= CurWarnKmh;
                 bool ovs = d.Valid && (ovsScreen || nearVne || AlertActive("ias_kmh", d.Ias));
                 OverspeedShow = editing || Previewing || ovs;
-                OverspeedCrit = d.Valid && CurVneKmh > 0 && d.Ias >= CurVneKmh - Cfg.OvsCritKmh;   // 기본 100 km/h 전부터 빠르게 깜빡
+                OverspeedCrit = d.Valid && CurVneKmh > 0 && d.Ias >= CurCritKmh;   // 기본 100 km/h 전부터 빠르게 깜빡
                 bool ovl = GameOverlayOpen(d);
                 bool show = editing || Previewing || (d.Valid && fgOk && !ovl);
                 if (Cfg.DebugLog && d.Valid) DebugLine(d, ovs, nearVne, ovl);
                 HudData dd = ((editing || Previewing) && !d.Valid) ? HudData.Sample() : d;
                 // 예시 화면도 설정을 따름 (꺼 둔 RWR 적기·미니맵 적기·미사일은 예시에서도 안 보이게)
                 if (!Cfg.RwrPlanes) dd.RwrPlanes = new List<double>();
-                if (!Cfg.MapEnemies) dd.Enemies = new List<KeyValuePair<double, double>>();
+                if (!Cfg.MapEnemies) { dd.Enemies = new List<KeyValuePair<double, double>>(); dd.EnemyAi = new List<KeyValuePair<double, double>>(); }
                 if (!Cfg.RwrMissile) { dd.Missiles = new List<double>(); dd.MissileR = new List<double>(); dd.MissileAge = new List<double>(); }
                 if (!Cfg.RadarTrack) dd.Radar = new List<double[]>();
                 {
@@ -5247,6 +7827,10 @@ namespace WtHud
                     CamPitch = 0;
                 }
                 UpdateNotch(dd, dd != d ? HudData.Sample().Missiles : notchMsl);
+                UpdateScan(d, scanNeed);
+                ClimbItem.Tick(d);
+                UpdateMapCells(d);
+                UpdateGround();
                 {
                     // 확대 가운데: X 락온 중이고 동그라미가 보이면 동그라미 → 아니면 Z 커서 "| |" → 아니면 동그라미
                     PointF cpt, opt; long cage, oage; double lkm; long lage;
@@ -5257,28 +7841,49 @@ namespace WtHud
                     TwsCursor = TwsSrc == "O" ? opt : cpt;
                 }
                 TwsLockOn = false;   // TWS 확대 없앰
+                FlightOn = d.Valid;
+                if (Cfg.ChatTranslate && d.Valid && fgKind == 1) CheckChatTab();
+                { int tot = ChatTr.Total; if (tot != chatTotalSeen) { if (ChatScroll > 0) ChatScroll += tot - chatTotalSeen; chatTotalSeen = tot; } }   // 넘겨 보는 중에 새 채팅이 와도 보던 자리 그대로
                 foreach (HudItem it in items)
                 {
                     bool want = show && it.Cfg.Visible && it.HasContent;
                     if (want && !it.Visible) { it.Show(); it.SetEditing(editing); it.KeepTop(); force = true; }
                     else if (!want && it.Visible) it.Hide();
                 }
-                string sig = Sig(dd) + NotchSig() + ArSig() + (FuelShort ? "|FS" + (Environment.TickCount / 50) : "") + "|L" + AoaLimState + "|" + FlapStage + AbOn + ((FreeLook || CamYaw != 0) ? "|F" + (int)(CamYaw * 4) + "," + (int)(CamPitch * 4) : "") + (TwsLockOn ? "|Z" + (Environment.TickCount / 50) : "");
+                string sig = Sig(dd) + NotchSig() + ArSig() + (FuelShort ? "|FS" + (Environment.TickCount / 50) : "") + "|L" + AoaLimState + "|" + FlapStage + AbOn + ((FreeLook || CamYaw != 0) ? "|F" + (int)(CamYaw * 4) + "," + (int)(CamPitch * 4) : "") + (TwsLockOn ? "|Z" + (Environment.TickCount / 50) : "") + "|C" + ChatTr.Total + "," + ChatScroll + "," + (Cfg.ChatTranslate ? ChatTrItem.FadeStep(this) : 0);
                 ringData = dd == d && d.Valid ? dd : null;
                 if (ringItem == null) ringItem = FindItem("ring");
                 ringShow = ringItem != null && ringItem.Visible && !editing;
+                string scanKey = ScanKey(), climbKey = ClimbItem.Key;
+                if (climbItem == null) climbItem = FindItem("fpm");
                 if (force || sig != lastSig)
                 {
                     foreach (HudItem it in items) if (it.Visible) it.Render(dd);
                     lastSig = sig;
                     force = false;
                     lastMirrorSeq = rwr.MirrorSeq;
+                    lastScanKey = scanKey;
+                    lastClimbKey = climbKey;
+                }
+                else
+                {
+                    if (scanKey != lastScanKey && scanItem != null && scanItem.Visible)
+                    {
+                        scanItem.Render(dd);   // TWS 네모만 다시 (다른 항목은 그대로)
+                        lastScanKey = scanKey;
+                    }
+                    if (climbKey != lastClimbKey && climbItem != null && climbItem.Visible)
+                    {
+                        climbItem.Render(dd);   // 상승각만 다시 (부드럽게 따라가는 중)
+                        lastClimbKey = climbKey;
+                    }
                 }
                 // 노치 [ ] 는 매번 하늘 속 자리로 옮김
                 foreach (HudItem it in items)
                 {
                     NotchItem ni = it as NotchItem; if (ni != null && ni.Visible) ni.MoveToTarget();
                     AirMarkItem am = it as AirMarkItem; if (am != null && am.Visible) am.MoveToTarget();
+                    ScanBoxItem sbi = it as ScanBoxItem; if (sbi != null && sbi.Visible) sbi.MoveToTarget();
                 }
 
                 if (tick % 25 == 0) Restack(); // 맨 위 유지 + 작은 항목이 위
@@ -5435,8 +8040,8 @@ namespace WtHud
             force = true;
             if (form != null && form.Visible) form.RefreshAll();
             if (editing)
-                tray.ShowBalloonTip(4000, "편집 모드",
-                    "항목을 마우스로 끌어서 옮기세요.\n항목 오른쪽 클릭 : 색 · 크기 · 숨기기\n끝내려면 " + Cfg.Hotkey + " 를 다시 누르세요.", ToolTipIcon.Info);
+                tray.ShowBalloonTip(4000, Lang.T("편집 모드"),
+                    Lang.T("항목을 마우스로 끌어서 옮기세요.\n항목 오른쪽 클릭 : 색 · 크기 · 숨기기\n끝내려면 ") + Cfg.Hotkey + Lang.T(" 를 다시 누르세요."), ToolTipIcon.Info);
         }
 
         public static Image Swatch(Color c)
@@ -5481,7 +8086,7 @@ namespace WtHud
                 Color c = PalColors[i];
                 list.Add(new ToolStripMenuItem(PalNames[i], Swatch(c), delegate { apply(c); }));
             }
-            list.Add(new ToolStripMenuItem("직접 고르기…", null, delegate
+            list.Add(new ToolStripMenuItem(Lang.T("직접 고르기…"), null, delegate
             {
                 Color c;
                 if (PickColor(current(), out c)) apply(c);
@@ -5516,17 +8121,17 @@ namespace WtHud
             tray.Icon = AppIcon;
             tray.Text = "WT HUD";
             ContextMenuStrip m = new ContextMenuStrip();
-            ToolStripMenuItem miOpen = new ToolStripMenuItem("설정 창 열기", null, delegate { ShowControl(); });
+            ToolStripMenuItem miOpen = new ToolStripMenuItem(Lang.T("설정 창 열기"), null, delegate { ShowControl(); });
             miOpen.Font = new Font(miOpen.Font, FontStyle.Bold);
             m.Items.Add(miOpen);
-            miEdit = new ToolStripMenuItem("편집 모드 (" + Cfg.Hotkey + ")", null, delegate { ToggleEdit(); });
+            miEdit = new ToolStripMenuItem(Lang.T("편집 모드 (") + Cfg.Hotkey + ")", null, delegate { ToggleEdit(); });
             m.Items.Add(miEdit);
 
-            ToolStripMenuItem col = new ToolStripMenuItem("전체 색 바꾸기");
+            ToolStripMenuItem col = new ToolStripMenuItem(Lang.T("전체 색 바꾸기"));
             AddColorItems(col, SetAllColor, delegate { return Cfg.Color; });
             m.Items.Add(col);
 
-            miSize = new ToolStripMenuItem("전체 크기");
+            miSize = new ToolStripMenuItem(Lang.T("전체 크기"));
             foreach (float f in new float[] { 0.8f, 1f, 1.25f, 1.5f, 2f })
             {
                 float ff = f;
@@ -5536,13 +8141,13 @@ namespace WtHud
             }
             m.Items.Add(miSize);
 
-            m.Items.Add(new ToolStripMenuItem("숨긴 항목 다시 보이기", null, delegate
+            m.Items.Add(new ToolStripMenuItem(Lang.T("숨긴 항목 다시 보이기"), null, delegate
             {
                 foreach (HudItem it in items) it.Cfg.Visible = true;
                 Save();
             }));
-            m.Items.Add(new ToolStripMenuItem("위치·크기 처음대로", null, delegate { ResetLayout(); }));
-            miHideFg = new ToolStripMenuItem("게임 화면이 아닐 때 숨기기", null, delegate
+            m.Items.Add(new ToolStripMenuItem(Lang.T("위치·크기 처음대로"), null, delegate { ResetLayout(); }));
+            miHideFg = new ToolStripMenuItem(Lang.T("게임 화면이 아닐 때 숨기기"), null, delegate
             {
                 Cfg.HideWhenNotFocused = !Cfg.HideWhenNotFocused;
                 miHideFg.Checked = Cfg.HideWhenNotFocused;
@@ -5551,7 +8156,7 @@ namespace WtHud
             miHideFg.Checked = Cfg.HideWhenNotFocused;
             m.Items.Add(miHideFg);
             m.Items.Add(new ToolStripSeparator());
-            m.Items.Add(new ToolStripMenuItem("끝내기", null, delegate { Quit(); }));
+            m.Items.Add(new ToolStripMenuItem(Lang.T("끝내기"), null, delegate { Quit(); }));
             m.Opening += delegate
             {
                 foreach (ToolStripItem x in miSize.DropDownItems)
@@ -5572,12 +8177,12 @@ namespace WtHud
             head.Enabled = false;
             m.Items.Add(head);
 
-            ToolStripMenuItem col = new ToolStripMenuItem("이 항목 색");
+            ToolStripMenuItem col = new ToolStripMenuItem(Lang.T("이 항목 색"));
             AddColorItems(col, delegate (Color c) { it.Cfg.Col = c; Save(); }, delegate { return ColorOf(it); });
-            col.DropDownItems.Add(new ToolStripMenuItem("전체 색 따르기", null, delegate { it.Cfg.Col = null; Save(); }));
+            col.DropDownItems.Add(new ToolStripMenuItem(Lang.T("전체 색 따르기"), null, delegate { it.Cfg.Col = null; Save(); }));
             m.Items.Add(col);
 
-            ToolStripMenuItem sz = new ToolStripMenuItem("이 항목 크기");
+            ToolStripMenuItem sz = new ToolStripMenuItem(Lang.T("이 항목 크기"));
             foreach (float f in new float[] { 0.8f, 1f, 1.25f, 1.5f, 2f })
             {
                 float ff = f;
@@ -5586,17 +8191,17 @@ namespace WtHud
                 sz.DropDownItems.Add(mi);
             }
             m.Items.Add(sz);
-            m.Items.Add(new ToolStripMenuItem("크기·길이 처음대로", null, delegate { it.Cfg.Scale = 1f; it.Cfg.SX = 1f; it.Cfg.SY = 1f; Save(); }));
+            m.Items.Add(new ToolStripMenuItem(Lang.T("크기·길이 처음대로"), null, delegate { it.Cfg.Scale = 1f; it.Cfg.SX = 1f; it.Cfg.SY = 1f; Save(); }));
             if (it.IsGauge)
             {
-                ToolStripMenuItem dir = new ToolStripMenuItem("막대 방향");
-                ToolStripMenuItem hz = new ToolStripMenuItem("가로", null, delegate { it.Cfg.Vertical = false; Save(); });
-                ToolStripMenuItem vt = new ToolStripMenuItem("세로", null, delegate { it.Cfg.Vertical = true; Save(); });
+                ToolStripMenuItem dir = new ToolStripMenuItem(Lang.T("막대 방향"));
+                ToolStripMenuItem hz = new ToolStripMenuItem(Lang.T("가로"), null, delegate { it.Cfg.Vertical = false; Save(); });
+                ToolStripMenuItem vt = new ToolStripMenuItem(Lang.T("세로"), null, delegate { it.Cfg.Vertical = true; Save(); });
                 hz.Checked = !it.Cfg.Vertical; vt.Checked = it.Cfg.Vertical;
                 dir.DropDownItems.Add(hz); dir.DropDownItems.Add(vt);
                 m.Items.Add(dir);
             }
-            m.Items.Add(new ToolStripMenuItem("숨기기", null, delegate { it.Cfg.Visible = false; Save(); }));
+            m.Items.Add(new ToolStripMenuItem(Lang.T("숨기기"), null, delegate { it.Cfg.Visible = false; Save(); }));
             m.Show(Cursor.Position);
         }
 
@@ -5624,33 +8229,33 @@ namespace WtHud
         public VneForm(App a)
         {
             app = a;
-            Text = "기체 파괴 속도 (이 속도를 넘으면 기체가 부서짐)";
+            Text = Lang.T("기체 파괴 속도 (이 속도를 넘으면 기체가 부서짐)");
             Font = new Font("Malgun Gothic", 10f);
             StartPosition = FormStartPosition.CenterScreen;
             ClientSize = new Size(760, 820);
             Icon = a.AppIcon;
             Label info = new Label();
-            info.Text = "기체 파괴 지시속도(km/h)입니다. 이 값의 94%쯤(게임 속도 경고가 뜨는 곳)부터 조준점 아래에 지금 속도와 이 값을 빨갛게 보여 줍니다.\n처음 값 = 게임 경고 속도(WTRTI 비행 자료) × 1.063 (라팔 1458 → 약 1550). 상황마다 달라서 대략적인 값이니, 칸을 눌러 고치면 바로 저장됩니다.";
-            info.SetBounds(12, 8, 736, 44);
-            grid.SetBounds(12, 56, 736, 708);
+            info.Text = Lang.T("기체 파괴 지시속도(km/h)입니다. 이 값의 94%쯤(게임 속도 경고가 뜨는 곳)부터 조준점 아래에 지금 속도와 이 값을 빨갛게 보여 줍니다.\n처음 값 = 게임 경고 속도(WTRTI 비행 자료) × 1.063 (라팔 1458 → 약 1550). 상황마다 달라서 대략적인 값이니, 칸을 눌러 고치면 바로 저장됩니다.");
+            info.SetBounds(12, 8, 736, 82);
+            grid.SetBounds(12, 94, 736, 670); grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing; grid.ColumnHeadersHeight = 28;
             grid.AllowUserToAddRows = true;
             grid.AllowUserToDeleteRows = true;
             grid.RowHeadersWidth = 28;
             grid.SelectionMode = DataGridViewSelectionMode.CellSelect;
-            grid.Columns.Add("id", "기체 ID (게임 정보)");
-            grid.Columns.Add("name", "이름");
-            grid.Columns.Add("kmh", "기체 파괴 속도 km/h");
+            grid.Columns.Add("id", Lang.T("기체 ID (게임 정보)"));
+            grid.Columns.Add("name", Lang.T("이름"));
+            grid.Columns.Add("kmh", Lang.T("기체 파괴 속도 km/h"));
             grid.Columns[0].Width = 250; grid.Columns[1].Width = 260; grid.Columns[2].Width = 160;
-            Button addCur = new Button(); addCur.Text = "지금 타는 기체 줄로 가기 / 추가";
+            Button addCur = new Button(); addCur.Text = Lang.T("지금 타는 기체 줄로 가기 / 추가");
             addCur.SetBounds(12, 774, 300, 34);
-            Button close = new Button(); close.Text = "닫기";
+            Button close = new Button(); close.Text = Lang.T("닫기");
             close.SetBounds(648, 774, 100, 34);
             Controls.AddRange(new Control[] { info, grid, addCur, close });
             close.Click += delegate { Close(); };
             addCur.Click += delegate
             {
                 string vt = app.Current.VType;
-                if (string.IsNullOrEmpty(vt)) { MessageBox.Show(this, "지금 기체 정보를 못 받았습니다. 비행 중이거나 격납고에서 기체를 고른 뒤 눌러 주세요.", Text); return; }
+                if (string.IsNullOrEmpty(vt)) { MessageBox.Show(this, Lang.T("지금 기체 정보를 못 받았습니다. 비행 중이거나 격납고에서 기체를 고른 뒤 눌러 주세요."), Text); return; }
                 foreach (DataGridViewRow r in grid.Rows)
                     if (!r.IsNewRow && Convert.ToString(r.Cells[0].Value) == vt) { grid.CurrentCell = r.Cells[2]; return; }
                 loading = true;
@@ -5740,15 +8345,15 @@ namespace WtHud
         static readonly double[] NearValues = { 2, 3, 5, 8, 10 };
         static readonly double[] FarValues = { 10, 15, 20, 30 };
         static readonly float[] TxValues = { 0.8f, 0.9f, 1f, 1.15f, 1.3f, 1.5f, 1.75f, 2f };
-        const string FontSep = "──── 아래는 한글이 없는 글꼴 ────";
-        static readonly string[] OlNames = { "없음", "얇게", "보통", "굵게", "아주 굵게" };
+        static readonly string FontSep = Lang.T("──── 아래는 한글이 없는 글꼴 ────");
+        static readonly string[] OlNames = { Lang.T("없음"), Lang.T("얇게"), Lang.T("보통"), Lang.T("굵게"), Lang.T("아주 굵게") };
         static readonly float[] OlValues = { 0f, 0.5f, 1f, 1.6f, 2.4f };
         readonly CheckBox editBtn = new CheckBox(), hideFg = new CheckBox(), openStart = new CheckBox(), rwrMsl = new CheckBox(), previewBtn = new CheckBox(), rwrPl = new CheckBox(), mapEn = new CheckBox(), radTr = new CheckBox();
         readonly ComboBox radRange = new ComboBox();
         static readonly double[] RadarRanges = { 10, 15, 20, 30, 37, 40, 50, 60, 74, 80, 100, 111, 120, 148, 150, 160 };
         readonly System.Windows.Forms.Timer stTimer = new System.Windows.Forms.Timer();
         static readonly float[] Sizes = { 0.6f, 0.8f, 1f, 1.25f, 1.5f, 2f, 2.5f };
-        static readonly string[] BdNames = { "없음", "옅게", "보통", "진하게" };
+        static readonly string[] BdNames = { Lang.T("없음"), Lang.T("옅게"), Lang.T("보통"), Lang.T("진하게") };
         static readonly int[] BdValues = { 0, 80, 130, 180 };
         static readonly int[] OpValues = { 100, 90, 80, 70, 60, 50, 40, 30 };
         readonly Panel allSwatch = new Panel();
@@ -5768,7 +8373,7 @@ namespace WtHud
         public ControlForm(App a)
         {
             app = a;
-            Text = "WT HUD 설정";
+            Text = Lang.T("WT HUD 설정");
             Font = new Font("Malgun Gothic", 10f);
             FormBorderStyle = FormBorderStyle.None;   // 테두리 없는 창: 맨 위 줄을 끌어서 옮김
             MaximizeBox = false;
@@ -5815,7 +8420,7 @@ namespace WtHud
             // ---- 왼쪽 메뉴 ----
             Panel nav = new Panel(); nav.SetBounds(0, 60, 180, 600); nav.BackColor = CBg;
             nav.Paint += delegate (object s, PaintEventArgs e) { using (Pen p = new Pen(CLine)) e.Graphics.DrawLine(p, 179, 0, 179, 600); };
-            string[] navNames = { "표시 항목", "모양", "적기 링·레이더", "경고", "기타" };
+            string[] navNames = { Lang.T("표시 항목"), Lang.T("모양"), Lang.T("적기 링·레이더"), Lang.T("지상전"), Lang.T("경고"), Lang.T("기타") };
             for (int i = 0; i < navNames.Length; i++)
             {
                 Button nb = new Button(); nb.Text = "   " + navNames[i];
@@ -5827,8 +8432,8 @@ namespace WtHud
                 navBtns.Add(nb); nav.Controls.Add(nb);
             }
 
-            // ---- 가운데: 페이지 5개 ----
-            for (int i = 0; i < 5; i++)
+            // ---- 가운데: 페이지 6개 ----
+            for (int i = 0; i < navNames.Length; i++)
             {
                 Panel pg = new Panel(); pg.SetBounds(181, 61, 879, 599); pg.BackColor = CBg; pg.Visible = false;
                 pages.Add(pg);
@@ -5836,11 +8441,11 @@ namespace WtHud
 
             // 1) 표시 항목
             Panel p1 = pages[0];
-            p1.Controls.Add(PageTitle("표시 항목", "HUD에 보일 값을 고릅니다 · 글자 = 오른쪽 아래 목록 한 줄, 그림 = 눈금·링"));
+            p1.Controls.Add(PageTitle(Lang.T("표시 항목"), Lang.T("HUD에 보일 값을 고릅니다 · 글자 = 오른쪽 아래 목록 한 줄, 그림 = 눈금·링")));
             search.SetBounds(20, 74, 420, 30); search.BackColor = CField; search.ForeColor = CFg; search.BorderStyle = BorderStyle.FixedSingle;
             search.TextChanged += delegate { ApplyFilter(); };
             Dark(onlyOn, false); onlyOn.Appearance = Appearance.Button; onlyOn.TextAlign = ContentAlignment.MiddleCenter;
-            onlyOn.Text = "켜진 것만 보기"; onlyOn.SetBounds(452, 72, 150, 34);
+            onlyOn.Text = Lang.T("켜진 것만 보기"); onlyOn.SetBounds(452, 72, 150, 34);
             onlyOn.CheckedChanged += delegate { ApplyFilter(); };
             grid.SetBounds(20, 116, 839, 400);
             grid.AllowUserToAddRows = false; grid.AllowUserToDeleteRows = false; grid.AllowUserToResizeRows = false;
@@ -5865,17 +8470,17 @@ namespace WtHud
             grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
             grid.ColumnHeadersHeight = 30;
             typeof(DataGridView).GetProperty("DoubleBuffered", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).SetValue(grid, true, null);
-            AddCol(new DataGridViewTextBoxColumn(), "항목", 330, true);
-            AddCol(new DataGridViewCheckBoxColumn(), "글자", 70, true);
-            AddCol(new DataGridViewCheckBoxColumn(), "그림", 70, true);
-            AddCol(new DataGridViewTextBoxColumn(), "지금 값", 120, true);
-            AddCol(new DataGridViewCheckBoxColumn(), "경고", 64, true);
+            AddCol(new DataGridViewTextBoxColumn(), Lang.T("항목"), 330, true);
+            AddCol(new DataGridViewCheckBoxColumn(), Lang.T("글자"), 70, true);
+            AddCol(new DataGridViewCheckBoxColumn(), Lang.T("그림"), 70, true);
+            AddCol(new DataGridViewTextBoxColumn(), Lang.T("지금 값"), 120, true);
+            AddCol(new DataGridViewCheckBoxColumn(), Lang.T("경고"), 64, true);
             DataGridViewComboBoxColumn mc = new DataGridViewComboBoxColumn();
-            mc.Items.AddRange("이상", "이하");
+            mc.Items.AddRange(Lang.T("이상"), Lang.T("이하"));
             mc.DisplayStyle = DataGridViewComboBoxDisplayStyle.Nothing;
             mc.FlatStyle = FlatStyle.Flat;
-            AddCol(mc, "조건", 76, false);
-            AddCol(new DataGridViewTextBoxColumn(), "기준값", 92, false);
+            AddCol(mc, Lang.T("조건"), 76, false);
+            AddCol(new DataGridViewTextBoxColumn(), Lang.T("기준값"), 92, false);
             foreach (DataGridViewColumn c in grid.Columns) c.SortMode = DataGridViewColumnSortMode.NotSortable;
             for (int ci = CText; ci <= CAlert; ci++) if (ci != CNow) grid.Columns[ci].HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleCenter;
             grid.Columns[CNow].DefaultCellStyle.ForeColor = CSub;
@@ -5976,70 +8581,70 @@ namespace WtHud
                 e.Control.BackColor = CField; e.Control.ForeColor = CFg;
             };
 
-            help.Text = "경고: 경고 스위치를 켜고 조건·기준값을 넣으면, 값이 넘어갈 때 빨간색으로 깜박입니다.";
+            help.Text = Lang.T("경고: 경고 스위치를 켜고 조건·기준값을 넣으면, 값이 넘어갈 때 빨간색으로 깜박입니다.");
             help.SetBounds(20, 524, 839, 24);
             help.ForeColor = CMuted;
             selLabel.SetBounds(20, 556, 300, 34);
             selLabel.TextAlign = ContentAlignment.MiddleLeft; selLabel.ForeColor = CSub;
             Dark(selColor, false); selColor.SetBounds(330, 556, 150, 34);
-            selColor.Text = "이 항목 색";
+            selColor.Text = Lang.T("이 항목 색");
             selColor.TextImageRelation = TextImageRelation.ImageBeforeText;
             Dark(selSize); selSize.SetBounds(490, 560, 130, 30);
             selSize.DropDownStyle = ComboBoxStyle.DropDownList;
-            Button orderBtn = new Button(); Dark(orderBtn, false); orderBtn.Text = "글자 그룹·순서"; orderBtn.SetBounds(614, 72, 170, 34);
+            Button orderBtn = new Button(); Dark(orderBtn, false); orderBtn.Text = Lang.T("글자 그룹·순서"); orderBtn.SetBounds(614, 72, 170, 34);
             orderBtn.Click += delegate { ShowTextOrder(); };
             p1.Controls.AddRange(new Control[] { search, onlyOn, orderBtn, grid, help, selLabel, selColor, selSize });
 
             // 2) 모양
             Panel p2 = pages[1];
-            p2.Controls.Add(PageTitle("모양", "HUD 전체의 색 · 크기 · 글꼴 · 배경"));
-            Dark(allColor, false); allColor.Text = "색 고르기"; allColor.SetBounds(200, 82, 160, 34);
+            p2.Controls.Add(PageTitle(Lang.T("모양"), Lang.T("HUD 전체의 색 · 크기 · 글꼴 · 배경")));
+            Dark(allColor, false); allColor.Text = Lang.T("색 고르기"); allColor.SetBounds(200, 82, 160, 34);
             allSwatch.SetBounds(370, 84, 30, 30); allSwatch.BorderStyle = BorderStyle.FixedSingle; allSwatch.BackColor = app.Cfg.Color;
             Dark(opacityBox); opacityBox.DropDownStyle = ComboBoxStyle.DropDownList; opacityBox.SetBounds(200, 432, 160, 30);
-            foreach (int v in OpValues) opacityBox.Items.Add(v == 100 ? "100 % (불투명)" : v + " %");
-            Label oh = Hint("HUD 전체를 반투명하게. 낮을수록 투명 (편집 모드에서는 잘 보이게 100%)", 372, 437); oh.Width = 520;
+            foreach (int v in OpValues) opacityBox.Items.Add(v == 100 ? Lang.T("100 % (불투명)") : v + " %");
+            Label oh = Hint(Lang.T("HUD 전체를 반투명하게. 낮을수록 투명 (편집 모드에서는 잘 보이게 100%)"), 372, 437); oh.Width = 500;
             Dark(allSize); allSize.DropDownStyle = ComboBoxStyle.DropDownList; allSize.SetBounds(200, 132, 160, 30);
             Dark(textSize); textSize.DropDownStyle = ComboBoxStyle.DropDownList; textSize.SetBounds(200, 178, 160, 30);
             Dark(fontBox); fontBox.DropDownStyle = ComboBoxStyle.DropDownList; fontBox.MaxDropDownItems = 20; fontBox.SetBounds(200, 224, 360, 30);
             Dark(outline); outline.DropDownStyle = ComboBoxStyle.DropDownList; outline.SetBounds(200, 270, 160, 30);
             Dark(backdrop); backdrop.DropDownStyle = ComboBoxStyle.DropDownList; backdrop.SetBounds(200, 316, 160, 30);
-            Dark(bgColor, false); bgColor.Text = "배경 색"; bgColor.TextImageRelation = TextImageRelation.ImageBeforeText; bgColor.SetBounds(372, 314, 150, 34);
-            Dark(resetBtn, false); resetBtn.Text = "위치·크기 처음대로"; resetBtn.SetBounds(200, 380, 200, 36);
-            Label rh = Hint("HUD 상자들의 위치와 크기를 처음 상태로 되돌립니다", 412, 386);
-            p2.Controls.AddRange(new Control[] { RowLabel("HUD 색", 88), allColor, RowLabel("전체 크기", 135), allSize, RowLabel("글자 크기", 181), textSize,
-                RowLabel("글꼴", 227), fontBox, RowLabel("테두리 굵기", 273), outline, RowLabel("배경", 319), backdrop, bgColor,
-                RowLabel("배치", 386), resetBtn, rh, allSwatch, RowLabel("투명도", 435), opacityBox, oh });
+            Dark(bgColor, false); bgColor.Text = Lang.T("배경 색"); bgColor.TextImageRelation = TextImageRelation.ImageBeforeText; bgColor.SetBounds(372, 314, 150, 34);
+            Dark(resetBtn, false); resetBtn.Text = Lang.T("위치·크기 처음대로"); resetBtn.SetBounds(200, 380, 200, 36);
+            Label rh = Hint(Lang.T("HUD 상자들의 위치와 크기를 처음 상태로 되돌립니다"), 412, 386);
+            p2.Controls.AddRange(new Control[] { RowLabel(Lang.T("HUD 색"), 88), allColor, RowLabel(Lang.T("전체 크기"), 135), allSize, RowLabel(Lang.T("글자 크기"), 181), textSize,
+                RowLabel(Lang.T("글꼴"), 227), fontBox, RowLabel(Lang.T("테두리 굵기"), 273), outline, RowLabel(Lang.T("배경"), 319), backdrop, bgColor,
+                RowLabel(Lang.T("배치"), 386), resetBtn, rh, allSwatch, RowLabel(Lang.T("투명도"), 435), opacityBox, oh });
 
             // 3) 적기 링·레이더
             Panel p3 = pages[2];
-            p3.Controls.Add(PageTitle("적기 링·레이더", "화면 가운데 원과 그 테두리의 적기·레이더 표적 표시"));
+            p3.Controls.Add(PageTitle(Lang.T("적기 링·레이더"), Lang.T("화면 가운데 원과 그 테두리의 적기·레이더 표적 표시")));
             Dark(ringSize); ringSize.DropDownStyle = ComboBoxStyle.DropDownList; ringSize.SetBounds(200, 84, 120, 30);
-            Dark(centerRing, false); centerRing.Text = "화면 가운데로 맞추기"; centerRing.SetBounds(332, 82, 200, 34);
-            Label r2 = new Label(); r2.Text = "빨강 ≤"; r2.SetBounds(200, 135, 56, 28); r2.ForeColor = Color.FromArgb(255, 110, 110); r2.TextAlign = ContentAlignment.MiddleLeft;
+            Dark(centerRing, false); centerRing.Text = Lang.T("화면 가운데로 맞추기"); centerRing.SetBounds(332, 82, 200, 34);
+            Label r2 = new Label(); r2.Text = Lang.T("빨강 ≤"); r2.SetBounds(200, 135, 56, 28); r2.ForeColor = Color.FromArgb(255, 110, 110); r2.TextAlign = ContentAlignment.MiddleLeft;
             Dark(nearBox); nearBox.DropDownStyle = ComboBoxStyle.DropDownList; nearBox.SetBounds(258, 134, 90, 30);
-            Label r3 = new Label(); r3.Text = "주황 ≤"; r3.SetBounds(366, 135, 56, 28); r3.ForeColor = Color.FromArgb(255, 170, 70); r3.TextAlign = ContentAlignment.MiddleLeft;
+            Label r3 = new Label(); r3.Text = Lang.T("주황 ≤"); r3.SetBounds(366, 135, 56, 28); r3.ForeColor = Color.FromArgb(255, 170, 70); r3.TextAlign = ContentAlignment.MiddleLeft;
             Dark(farBox); farBox.DropDownStyle = ComboBoxStyle.DropDownList; farBox.SetBounds(424, 134, 90, 30);
-            Label r4 = Hint("그보다 멀면 노랑", 528, 137);
-            Dark(mapEn); mapEn.Text = "미니맵 적기 표시 (발견된 적 · 거리 포함)"; mapEn.SetBounds(200, 182, 500, 30);
-            Dark(radTr); radTr.Text = "레이더 표적 추적 (TWS)"; radTr.SetBounds(200, 222, 230, 30);
-            Label rr = Hint("레이더 화면 맨 위 거리", 440, 225); rr.Width = 150;
+            Label r4 = Hint(Lang.T("그보다 멀면 노랑"), 528, 137); r4.Width = 340;
+            Dark(mapEn); mapEn.Text = Lang.T("미니맵 적기 표시 (발견된 적 · 거리 포함)"); mapEn.SetBounds(200, 182, 500, 30);
+            Dark(radTr); radTr.Text = Lang.T("레이더 표적 추적 (TWS)"); radTr.SetBounds(200, 222, 230, 30);
+            Label rr = Hint(Lang.T("레이더 화면 맨 위 거리"), 440, 225); rr.Width = 150;
             Dark(radRange); radRange.DropDownStyle = ComboBoxStyle.DropDownList; radRange.SetBounds(596, 223, 110, 30);
             foreach (double v in RadarRanges) radRange.Items.Add(v + " km");
-            p3.Controls.AddRange(new Control[] { RowLabel("링 지름", 87), ringSize, centerRing, RowLabel("거리 색", 137), r2, nearBox, r3, farBox, r4,
-                RowLabel("적기", 185), mapEn, RowLabel("레이더", 225), radTr, rr, radRange });
+            p3.Controls.AddRange(new Control[] { RowLabel(Lang.T("링 지름"), 87), ringSize, centerRing, RowLabel(Lang.T("거리 색"), 137), r2, nearBox, r3, farBox, r4,
+                RowLabel(Lang.T("적기"), 185), mapEn, RowLabel(Lang.T("레이더"), 225), radTr, rr, radRange });
             ComboBox fovBox = new ComboBox(); Dark(fovBox); fovBox.DropDownStyle = ComboBoxStyle.DropDownList; fovBox.SetBounds(296, 315, 100, 30);
             int[] fovVals = { 60, 65, 70, 75, 80, 85, 90, 95, 100, 110 };
             foreach (int v in fovVals) fovBox.Items.Add(v + " °");
             fovBox.SelectedIndex = NearestI(fovVals, (int)Math.Round(app.Cfg.CamFov));
             fovBox.SelectedIndexChanged += delegate { if (fovBox.SelectedIndex >= 0) { app.Cfg.CamFov = fovVals[fovBox.SelectedIndex]; app.Save(); } };
-            Label fh = Hint("하늘 표시가 실제 비행장보다 가운데 쪽이면 값을 올리고, 바깥쪽이면 내리세요", 408, 318); fh.Width = 470;
-            Label n2 = new Label(); n2.Text = "화면 시야각"; n2.ForeColor = CSub; n2.SetBounds(200, 315, 90, 28); n2.TextAlign = ContentAlignment.MiddleLeft;
-            p3.Controls.AddRange(new Control[] { RowLabel("비행장", 317), n2, fovBox, fh });
+            Label fh = Hint(Lang.T("하늘 표시가 실제 비행장보다 가운데 쪽이면 값을 올리고, 바깥쪽이면 내리세요"), 408, 318); fh.Width = 470;
+            Label n2 = new Label(); n2.Text = Lang.T("화면 시야각"); n2.ForeColor = CSub; n2.SetBounds(200, 315, 90, 28); n2.TextAlign = ContentAlignment.MiddleLeft;
+            p3.Controls.AddRange(new Control[] { RowLabel(Lang.T("비행장"), 317), n2, fovBox, fh });
             ComboBox spanBox = new ComboBox(); Dark(spanBox); spanBox.DropDownStyle = ComboBoxStyle.DropDownList; spanBox.SetBounds(296, 273, 100, 30);
             double[] spanVals = { 30, 45, 60, 70, 80, 90, 100, 120 };
             foreach (double v in spanVals) spanBox.Items.Add("± " + v + "°");
             Label sh = Hint("", 408, 276); sh.Width = 460;
-            Label s1 = new Label(); s1.Text = "레이더 좌우 끝"; s1.ForeColor = CSub; s1.SetBounds(196, 273, 100, 28); s1.TextAlign = ContentAlignment.MiddleLeft;
+            Label s1 = new Label(); s1.Text = Lang.T("레이더 좌우 끝"); s1.ForeColor = CSub; s1.SetBounds(180, 273, 116, 28); s1.TextAlign = ContentAlignment.MiddleLeft;
             bool spanSync = false;
             string spanFor = null;
             EventHandler spanRefresh = delegate
@@ -6050,7 +8655,7 @@ namespace WtHud
                 spanSync = true;
                 spanBox.SelectedIndex = NearestD(spanVals, app.Cfg.SpanFor(vt));
                 spanSync = false;
-                sh.Text = "게임 레이더 화면 위 \"-100° 100°\" 숫자와 맞추기 · 지금 기체: " + (string.IsNullOrEmpty(vt) ? "(아직 모름)" : vt);
+                sh.Text = Lang.T("게임 레이더 화면 위 \"-100° 100°\" 숫자와 맞추기 · 지금 기체: ") + (string.IsNullOrEmpty(vt) ? Lang.T("(아직 모름)") : vt);
             };
             spanRefresh(null, EventArgs.Empty);
             spanBox.SelectedIndexChanged += delegate
@@ -6060,79 +8665,140 @@ namespace WtHud
             };
             stTimer.Tick += spanRefresh;
             p3.Controls.AddRange(new Control[] { s1, spanBox, sh });
-            CheckBox ringRad = new CheckBox(); Dark(ringRad); ringRad.Text = "링에 레이더 적 위치 (하늘색 ◆)"; ringRad.SetBounds(200, 357, 250, 30); ringRad.Checked = app.Cfg.RingRadarMarks;
+            CheckBox ringRad = new CheckBox(); Dark(ringRad); ringRad.Text = Lang.T("링에 레이더 적 위치 (하늘색 ◆)"); ringRad.SetBounds(200, 357, 400, 30); ringRad.Checked = app.Cfg.RingRadarMarks;
             ringRad.CheckedChanged += delegate { app.Cfg.RingRadarMarks = ringRad.Checked; app.Save(); };
-            p3.Controls.AddRange(new Control[] { RowLabel("링 표시", 359), ringRad });
+            p3.Controls.AddRange(new Control[] { RowLabel(Lang.T("링 표시"), 359), ringRad });
             // 비행장 표시: 아군·적 × 링·하늘 표시 네 가지를 따로 켜고 끔
-            CheckBox ringHome = new CheckBox(); Dark(ringHome); ringHome.Text = "링 아군 (파랑)"; ringHome.SetBounds(200, 397, 160, 30); ringHome.Checked = app.Cfg.RingHomes;
+            CheckBox ringHome = new CheckBox(); Dark(ringHome); ringHome.Text = Lang.T("링 아군 (파랑)"); ringHome.SetBounds(200, 397, 160, 30); ringHome.Checked = app.Cfg.RingHomes;
             ringHome.CheckedChanged += delegate { app.Cfg.RingHomes = ringHome.Checked; app.Save(); };
-            CheckBox ringFoe = new CheckBox(); Dark(ringFoe); ringFoe.Text = "링 적 (보라)"; ringFoe.SetBounds(365, 397, 150, 30); ringFoe.Checked = app.Cfg.RingFoeBases;
+            CheckBox ringFoe = new CheckBox(); Dark(ringFoe); ringFoe.Text = Lang.T("링 적 (보라)"); ringFoe.SetBounds(365, 397, 150, 30); ringFoe.Checked = app.Cfg.RingFoeBases;
             ringFoe.CheckedChanged += delegate { app.Cfg.RingFoeBases = ringFoe.Checked; app.Save(); };
-            CheckBox arHome = new CheckBox(); Dark(arHome); arHome.Text = "하늘 아군 (파랑)"; arHome.SetBounds(520, 397, 170, 30); arHome.Checked = app.Cfg.ArHomes;
+            CheckBox arHome = new CheckBox(); Dark(arHome); arHome.Text = Lang.T("하늘 아군 (파랑)"); arHome.SetBounds(520, 397, 170, 30); arHome.Checked = app.Cfg.ArHomes;
             arHome.CheckedChanged += delegate { app.Cfg.ArHomes = arHome.Checked; app.Save(); };
-            CheckBox arFoe = new CheckBox(); Dark(arFoe); arFoe.Text = "하늘 적 (보라)"; arFoe.SetBounds(695, 397, 165, 30); arFoe.Checked = app.Cfg.ArFoes;
+            CheckBox arFoe = new CheckBox(); Dark(arFoe); arFoe.Text = Lang.T("하늘 적 (보라)"); arFoe.SetBounds(695, 397, 165, 30); arFoe.Checked = app.Cfg.ArFoes;
             arFoe.CheckedChanged += delegate { app.Cfg.ArFoes = arFoe.Checked; app.Save(); };
-            CheckBox miniB = new CheckBox(); Dark(miniB); miniB.Text = "적 미니베이스(폭격 지점)도 표시 · 빨간 폭탄, 아군이 나보다 가까우면 검은 폭탄 + X"; miniB.SetBounds(200, 433, 640, 30); miniB.Checked = app.Cfg.MiniBases;
+            CheckBox miniB = new CheckBox(); Dark(miniB); miniB.Text = Lang.T("적 미니베이스(폭격 지점)도 표시 · 빨간 폭탄, 아군이 나보다 가까우면 검은 폭탄 + X"); miniB.SetBounds(200, 433, 640, 30); miniB.Checked = app.Cfg.MiniBases;
             miniB.CheckedChanged += delegate { app.Cfg.MiniBases = miniB.Checked; app.Save(); };
-            Label bh = Hint("활주로 = 비행장, 폭탄 = 미베 (부수면 사라짐) · 하늘 표시는 표시 항목의 \"비행장 하늘 표시 (AR)\"를 켜야 보입니다", 200, 469); bh.Width = 640;
-            p3.Controls.AddRange(new Control[] { RowLabel("비행장 표시", 399), ringHome, ringFoe, arHome, arFoe, RowLabel("미니베이스", 435), miniB, bh });
+            Label bh = Hint(Lang.T("활주로 = 비행장, 폭탄 = 미베 (부수면 사라짐) · 하늘 표시는 표시 항목의 \"비행장 하늘 표시 (AR)\"를 켜야 보입니다"), 200, 469); bh.Width = 640;
+            p3.Controls.AddRange(new Control[] { RowLabel(Lang.T("비행장 표시"), 399), ringHome, ringFoe, arHome, arFoe, RowLabel(Lang.T("미니베이스"), 435), miniB, bh });
+            CheckBox mapCell = new CheckBox(); Dark(mapCell); mapCell.Text = Lang.T("M 큰 지도에 적기가 있던 칸 빨갛게"); mapCell.SetBounds(200, 503, 300, 30); mapCell.Checked = app.Cfg.MapCells;
+            mapCell.CheckedChanged += delegate { app.Cfg.MapCells = mapCell.Checked; app.Save(); };
+            CheckBox skipAi = new CheckBox(); Dark(skipAi); skipAi.Text = Lang.T("AI 적기 따로 (링에 파랑 · 경고·지도 칸에서 뺌)"); skipAi.SetBounds(506, 503, 372, 30); skipAi.Checked = app.Cfg.SkipAi;
+            skipAi.CheckedChanged += delegate { app.Cfg.SkipAi = skipAi.Checked; Telemetry.SkipAi = skipAi.Checked; app.Save(); };
+            p3.Controls.AddRange(new Control[] { RowLabel(Lang.T("큰 지도"), 505), mapCell, skipAi });
+
+            // 지상전
+            Panel pG = pages[3];
+            pG.Controls.Add(PageTitle(Lang.T("지상전"), Lang.T("탱크를 탔을 때만 쓰는 기능 · 비행기 HUD 와 따로 움직입니다")));
+            CheckBox gKeep = new CheckBox(); Dark(gKeep); gKeep.Text = Lang.T("미니맵에서 사라진 적을 연하게 남기기"); gKeep.SetBounds(200, 84, 500, 30); gKeep.Checked = app.Cfg.GroundKeep;
+            ComboBox gSec = new ComboBox(); Dark(gSec); gSec.DropDownStyle = ComboBoxStyle.DropDownList; gSec.SetBounds(200, 134, 120, 30);
+            int[] gSecVals = { 10, 15, 20, 30, 45, 60, 90 };
+            foreach (int v in gSecVals) gSec.Items.Add(v + Lang.T(" 초"));
+            gSec.SelectedIndex = NearestI(gSecVals, app.Cfg.GroundSec);
+            gSec.SelectedIndexChanged += delegate { if (gSec.SelectedIndex >= 0) { app.Cfg.GroundSec = gSecVals[gSec.SelectedIndex]; app.ApplyGround(); app.Save(); } };
+            ComboBox gAl = new ComboBox(); Dark(gAl); gAl.DropDownStyle = ComboBoxStyle.DropDownList; gAl.SetBounds(200, 184, 120, 30);
+            gAl.Items.Add(Lang.T("연하게")); gAl.Items.Add(Lang.T("보통")); gAl.Items.Add(Lang.T("진하게"));
+            gAl.SelectedIndex = app.Cfg.GroundAlpha;
+            gAl.SelectedIndexChanged += delegate { if (gAl.SelectedIndex >= 0) { app.Cfg.GroundAlpha = gAl.SelectedIndex; app.ApplyGround(); app.Save(); } };
+            CheckBox gAir = new CheckBox(); Dark(gAir); gAir.Text = Lang.T("적 비행기·헬기도 남기기 (세모)"); gAir.SetBounds(200, 232, 400, 30); gAir.Checked = app.Cfg.GroundAir;
+            gAir.CheckedChanged += delegate { app.Cfg.GroundAir = gAir.Checked; app.ApplyGround(); app.Save(); };
+            Label gSt = new Label(); gSt.ForeColor = CFg; gSt.SetBounds(200, 282, 460, 28); gSt.TextAlign = ContentAlignment.MiddleLeft;
+            Button gRe = new Button(); Dark(gRe, false); gRe.Text = Lang.T("미니맵 다시 찾기"); gRe.SetBounds(670, 279, 170, 34);
+            gRe.Click += delegate { app.Ground.Refind = true; gSt.Text = Lang.T("다시 찾습니다"); };
+            Label gHint = new Label(); gHint.ForeColor = CMuted; gHint.SetBounds(200, 330, 640, 110);
+            gHint.Text = Lang.T("마지막으로 보인 자리에 빨간 마름모를 남기고, 시간이 갈수록 더 옅어집니다.\n같은 적이 근처에 다시 보이면 남은 표시는 지워집니다.\n파괴된 적(미니맵에 해골이 뜬 적)은 남기지 않습니다.\n미니맵 자리는 게임 지도 그림과 화면을 비교해 스스로 찾습니다. 미니맵 크기를 바꿨으면 \"다시 찾기\"를 누르세요.");
+            EventHandler gEn = delegate { gSec.Enabled = gAl.Enabled = gAir.Enabled = gRe.Enabled = gKeep.Checked; };
+            gKeep.CheckedChanged += delegate { app.Cfg.GroundKeep = gKeep.Checked; app.ApplyGround(); app.Save(); gEn(null, EventArgs.Empty); };
+            gEn(null, EventArgs.Empty);
+            stTimer.Tick += delegate { string gs0 = app.Ground.Status; if (gSt.Text != gs0) gSt.Text = gs0; };
+            pG.Controls.AddRange(new Control[] { RowLabel(Lang.T("사라진 적"), 85), gKeep, RowLabel(Lang.T("남기는 시간"), 135), gSec, RowLabel(Lang.T("진하기"), 185), gAl, RowLabel(Lang.T("비행기"), 233), gAir, RowLabel(Lang.T("미니맵"), 282), gSt, gRe, gHint });
 
             // 4) 경고
-            Panel p4 = pages[3];
-            p4.Controls.Add(PageTitle("경고", "넘으면 빨갛게 깜박이는 값들"));
-            Button vneBtn = new Button(); Dark(vneBtn, false); vneBtn.Text = "기체 파괴 속도 표…";
+            Panel p4 = pages[4];
+            p4.Controls.Add(PageTitle(Lang.T("경고"), Lang.T("넘으면 빨갛게 깜박이는 값들")));
+            Button vneBtn = new Button(); Dark(vneBtn, false); vneBtn.Text = Lang.T("기체 파괴 속도 표…");
             vneBtn.SetBounds(200, 82, 240, 36);
             vneBtn.Click += delegate { app.ShowVneForm(); };
-            Label vh = Hint("기체마다 이 속도의 94%를 넘으면 조준점 아래에 빨간 속도가 뜹니다", 200, 126); vh.Width = 640;
-            Button toItems = new Button(); Dark(toItems, false); toItems.Text = "표시 항목에서 경고 고르기"; toItems.SetBounds(200, 176, 240, 36);
+            Label vh = Hint(Lang.T("기체마다 이 속도의 94%를 넘으면 조준점 아래에 빨간 속도가 뜹니다"), 200, 126); vh.Width = 640;
+            Button toItems = new Button(); Dark(toItems, false); toItems.Text = Lang.T("표시 항목에서 경고 고르기"); toItems.SetBounds(200, 176, 240, 36);
             toItems.Click += delegate { ShowPage(0); };
-            Label ih = Hint("항목마다 경고 스위치를 켜고 조건(이상·이하)과 기준값을 넣습니다 · 예: 연료 남은시간(애프터버너) 이하 120", 200, 220); ih.Width = 660;
-            p4.Controls.AddRange(new Control[] { RowLabel("과속", 88), vneBtn, vh, RowLabel("항목별 경고", 182), toItems, ih });
+            Label ih = Hint(Lang.T("항목마다 경고 스위치를 켜고 조건(이상·이하)과 기준값을 넣습니다 · 예: 연료 남은시간(애프터버너) 이하 120"), 200, 220); ih.Width = 660;
+            p4.Controls.AddRange(new Control[] { RowLabel(Lang.T("과속"), 88), vneBtn, vh, RowLabel(Lang.T("항목별 경고"), 182), toItems, ih });
 
             // 5) 기타
-            Panel p5 = pages[4];
-            p5.Controls.Add(PageTitle("기타", "켜고 끄는 방식"));
-            Dark(hideFg); hideFg.Text = "게임 화면이 아닐 때 HUD 숨기기"; hideFg.SetBounds(30, 84, 500, 30);
-            Dark(openStart); openStart.Text = "프로그램을 켤 때 이 창 열기"; openStart.SetBounds(30, 122, 500, 30);
-            p5.Controls.AddRange(new Control[] { hideFg, openStart });
-            Label akl = new Label(); akl.Text = "받음각 제한"; akl.ForeColor = CSub; akl.SetBounds(30, 214, 140, 30); akl.TextAlign = ContentAlignment.MiddleLeft;
-            ComboBox aks = new ComboBox(); Dark(aks); aks.DropDownStyle = ComboBoxStyle.DropDownList; aks.SetBounds(176, 214, 190, 30);
-            aks.Items.Add("출격할 때 꺼짐"); aks.Items.Add("출격할 때 켜짐");
+            Panel p5 = pages[5];
+            p5.Controls.Add(PageTitle(Lang.T("기타"), Lang.T("언어 · 채팅 · 편집 모드 · HUD 크기 · 플랩")));
+            Dark(hideFg); hideFg.Text = Lang.T("게임 화면이 아닐 때 HUD 숨기기"); hideFg.SetBounds(30, 112, 400, 30);
+            Font hf = new Font("Malgun Gothic", 9f);
+            Label lgL = new Label(); lgL.Text = "언어 / Language"; lgL.ForeColor = CSub; lgL.SetBounds(30, 74, 140, 30); lgL.TextAlign = ContentAlignment.MiddleLeft;
+            ComboBox lgB = new ComboBox(); Dark(lgB); lgB.DropDownStyle = ComboBoxStyle.DropDownList; lgB.SetBounds(176, 74, 160, 30);
+            lgB.Items.Add("한국어"); lgB.Items.Add("English"); lgB.SelectedIndex = Lang.En ? 1 : 0;
+            Label lgH = Hint(Lang.T("바꾸면 HUD가 잠깐 꺼졌다가 다시 켜집니다"), 348, 75); lgH.Width = 510;
+            lgB.SelectionChangeCommitted += delegate
+            {
+                if ((lgB.SelectedIndex == 1) == Lang.En) return;
+                app.Cfg.Language = lgB.SelectedIndex == 1 ? "en" : "ko"; app.Restart(5);
+            };
+            p5.Controls.AddRange(new Control[] { lgL, lgB, lgH });
+            Dark(openStart); openStart.Text = Lang.T("프로그램을 켤 때 이 창 열기"); openStart.SetBounds(440, 112, 420, 30);
+            CheckBox chatTr = new CheckBox(); Dark(chatTr); chatTr.Text = Lang.T("채팅 자동 번역 (외국어 채팅 → 한글)"); chatTr.SetBounds(30, 148, 500, 30);
+            chatTr.Checked = app.Cfg.ChatTranslate;
+            chatTr.CheckedChanged += delegate { app.Cfg.ChatTranslate = chatTr.Checked; app.ChatTr.On = chatTr.Checked; app.Save(); };
+            p5.Controls.AddRange(new Control[] { hideFg, openStart, chatTr });
+            // 내 채팅 영어로: 키를 누르면 입력칸 → 한글로 쓰고 Enter → 영어로 복사 → 게임 채팅에서 Ctrl+V
+            Label mcl = new Label(); mcl.Text = Lang.T("내 채팅 → 영어 복사 키"); mcl.ForeColor = CSub; mcl.SetBounds(30, 184, 190, 30); mcl.TextAlign = ContentAlignment.MiddleLeft;
+            ComboBox mck = new ComboBox(); Dark(mck); mck.DropDownStyle = ComboBoxStyle.DropDownList; mck.SetBounds(226, 184, 110, 30);
+            Keys[] mcVals = { Keys.None, Keys.F6, Keys.F7, Keys.F9, Keys.F10, Keys.F11, Keys.F12, Keys.Insert, Keys.Home, Keys.PageUp, Keys.Pause, Keys.Scroll };
+            foreach (Keys mkv in mcVals) mck.Items.Add(mkv == Keys.None ? Lang.T("끔") : mkv.ToString());
+            mck.SelectedIndex = Math.Max(0, Array.IndexOf(mcVals, app.Cfg.MyChatKey));
+            Label mch = new Label(); mch.ForeColor = CMuted; mch.Font = hf; mch.SetBounds(348, 184, 510, 30); mch.TextAlign = ContentAlignment.MiddleLeft;
+            mch.Text = Lang.T("한글로 쓰고 Enter → 게임 채팅에서 Ctrl+V");
+            mck.SelectedIndexChanged += delegate
+            {
+                if (mck.SelectedIndex < 0) return;
+                app.Cfg.MyChatKey = mcVals[mck.SelectedIndex];
+                bool ok = app.RegisterMyChat(); app.Save();
+                mch.Text = ok ? Lang.T("한글로 쓰고 Enter → 게임 채팅에서 Ctrl+V") : Lang.T("이 키는 다른 프로그램이 쓰고 있어요");
+            };
+            p5.Controls.AddRange(new Control[] { mcl, mck, mch });
+            Label akl = new Label(); akl.Text = Lang.T("받음각 제한"); akl.ForeColor = CSub; akl.SetBounds(30, 230, 140, 30); akl.TextAlign = ContentAlignment.MiddleLeft;
+            ComboBox aks = new ComboBox(); Dark(aks); aks.DropDownStyle = ComboBoxStyle.DropDownList; aks.SetBounds(176, 230, 190, 30);
+            aks.Items.Add(Lang.T("출격할 때 꺼짐")); aks.Items.Add(Lang.T("출격할 때 켜짐"));
             aks.SelectedIndex = app.Cfg.AoaLimStartOn ? 1 : 0;
             aks.SelectedIndexChanged += delegate { app.Cfg.AoaLimStartOn = aks.SelectedIndex == 1; app.Save(); };
-            Label akh = new Label(); akh.ForeColor = CMuted; akh.SetBounds(30, 254, 820, 44);
-            akh.Text = "키는 \"표시 항목\" 표의 받음각 제한 줄, 그림 칸에서 정합니다. 게임은 이 상태를 알려 주지 않아서 키로 따라갑니다.\n출격할 때마다 이 상태로 돌아갑니다. HUD 표시가 게임과 반대면 이것을 바꿔 맞추세요.";
+            Label akh = new Label(); akh.ForeColor = CMuted; akh.Font = hf; akh.SetBounds(30, 264, 830, 38);
+            akh.Text = Lang.T("키는 \"표시 항목\" 표의 받음각 제한 줄, 그림 칸에서 정합니다. 게임은 이 상태를 알려 주지 않아서 키로 따라갑니다.\n출격할 때마다 이 상태로 돌아갑니다. HUD 표시가 게임과 반대면 이것을 바꿔 맞추세요.");
             p5.Controls.AddRange(new Control[] { akl, aks, akh });
             // 편집 모드 격자
-            Label gl = new Label(); gl.Text = "편집 모드"; gl.ForeColor = CSub; gl.SetBounds(30, 318, 140, 30); gl.TextAlign = ContentAlignment.MiddleLeft;
-            CheckBox gShow = new CheckBox(); Dark(gShow); gShow.Text = "격자 보기"; gShow.SetBounds(176, 318, 130, 30); gShow.Checked = app.Cfg.EditGrid;
+            Label gl = new Label(); gl.Text = Lang.T("편집 모드"); gl.ForeColor = CSub; gl.SetBounds(30, 312, 140, 30); gl.TextAlign = ContentAlignment.MiddleLeft;
+            CheckBox gShow = new CheckBox(); Dark(gShow); gShow.Text = Lang.T("격자 보기"); gShow.SetBounds(176, 312, 130, 30); gShow.Checked = app.Cfg.EditGrid;
             gShow.CheckedChanged += delegate { app.Cfg.EditGrid = gShow.Checked; app.Save(); app.UpdateGrid(); };
-            CheckBox gSnap = new CheckBox(); Dark(gSnap); gSnap.Text = "격자에 붙이기"; gSnap.SetBounds(316, 318, 150, 30); gSnap.Checked = app.Cfg.GridSnap;
+            CheckBox gSnap = new CheckBox(); Dark(gSnap); gSnap.Text = Lang.T("격자에 붙이기"); gSnap.SetBounds(316, 312, 150, 30); gSnap.Checked = app.Cfg.GridSnap;
             gSnap.CheckedChanged += delegate { app.Cfg.GridSnap = gSnap.Checked; app.Save(); };
-            Label gsl = new Label(); gsl.Text = "칸 크기"; gsl.ForeColor = CSub; gsl.SetBounds(480, 318, 70, 30); gsl.TextAlign = ContentAlignment.MiddleLeft;
-            ComboBox gSize = new ComboBox(); Dark(gSize); gSize.DropDownStyle = ComboBoxStyle.DropDownList; gSize.SetBounds(552, 318, 110, 30);
+            Label gsl = new Label(); gsl.Text = Lang.T("칸 크기"); gsl.ForeColor = CSub; gsl.SetBounds(480, 312, 70, 30); gsl.TextAlign = ContentAlignment.MiddleLeft;
+            ComboBox gSize = new ComboBox(); Dark(gSize); gSize.DropDownStyle = ComboBoxStyle.DropDownList; gSize.SetBounds(552, 312, 110, 30);
             int[] gVals = { 10, 20, 40, 80 };
             foreach (int v in gVals) gSize.Items.Add(v + " px");
             gSize.SelectedIndex = NearestI(gVals, app.Cfg.GridPx);
             gSize.SelectedIndexChanged += delegate { if (gSize.SelectedIndex >= 0) { app.Cfg.GridPx = gVals[gSize.SelectedIndex]; app.Save(); app.UpdateGrid(); } };
-            Label gh = new Label(); gh.ForeColor = CMuted; gh.SetBounds(30, 356, 820, 44);
-            gh.Text = "편집 모드에서 화면에 격자를 깔고, 항목을 끌거나 늘릴 때 격자 선에 붙입니다. 노란 선 = 화면 가운데.\n끌 때 Shift 를 누르고 있으면 붙지 않고 자유롭게 움직입니다.";
+            Label gh = new Label(); gh.ForeColor = CMuted; gh.Font = hf; gh.SetBounds(30, 346, 830, 38);
+            gh.Text = Lang.T("편집 모드에서 화면에 격자를 깔고, 항목을 끌거나 늘릴 때 격자 선에 붙입니다. 노란 선 = 화면 가운데.\n끌 때 Shift 를 누르고 있으면 붙지 않고 자유롭게 움직입니다.");
             p5.Controls.AddRange(new Control[] { gl, gShow, gSnap, gsl, gSize, gh });
             // HUD 크기 맞춤 (해상도)
-            Label rl = new Label(); rl.Text = "HUD 크기 맞춤"; rl.ForeColor = CSub; rl.SetBounds(30, 422, 140, 30); rl.TextAlign = ContentAlignment.MiddleLeft;
-            ComboBox rMode = new ComboBox(); Dark(rMode); rMode.DropDownStyle = ComboBoxStyle.DropDownList; rMode.SetBounds(176, 422, 290, 30);
-            rMode.Items.Add("자동 (화면 해상도에 맞춰 줄이고 늘림)"); rMode.Items.Add("끔 (2560x1440 기준 크기 그대로)"); rMode.Items.Add("직접 배율");
-            ComboBox rScale = new ComboBox(); Dark(rScale); rScale.DropDownStyle = ComboBoxStyle.DropDownList; rScale.SetBounds(476, 422, 110, 30);
+            Label rl = new Label(); rl.Text = Lang.T("HUD 크기 맞춤"); rl.ForeColor = CSub; rl.SetBounds(30, 394, 140, 30); rl.TextAlign = ContentAlignment.MiddleLeft;
+            ComboBox rMode = new ComboBox(); Dark(rMode); rMode.DropDownStyle = ComboBoxStyle.DropDownList; rMode.SetBounds(176, 394, 290, 30);
+            rMode.Items.Add(Lang.T("자동 (화면 해상도에 맞춰 줄이고 늘림)")); rMode.Items.Add(Lang.T("끔 (2560x1440 기준 크기 그대로)")); rMode.Items.Add(Lang.T("직접 배율"));
+            ComboBox rScale = new ComboBox(); Dark(rScale); rScale.DropDownStyle = ComboBoxStyle.DropDownList; rScale.SetBounds(476, 394, 110, 30);
             int[] rVals = { 50, 60, 65, 70, 75, 80, 85, 90, 95, 100, 110, 125, 150 };
             foreach (int v in rVals) rScale.Items.Add(v + " %");
             rScale.SelectedIndex = NearestI(rVals, (int)Math.Round(app.Cfg.ResScale * 100));
-            Label rHint = new Label(); rHint.ForeColor = CMuted; rHint.SetBounds(30, 460, 820, 66);
+            Label rHint = new Label(); rHint.ForeColor = CMuted; rHint.Font = hf; rHint.SetBounds(30, 428, 830, 54);
             Action rInfo = delegate
             {
                 rScale.Enabled = app.Cfg.ResMode == 2;
                 Rectangle sb = Screen.PrimaryScreen.Bounds;
-                rHint.Text = "지금 화면 " + sb.Width + "x" + sb.Height + " → HUD 배율 " + (int)Math.Round(App.ResK * 100) + "%  (항목별 크기와 따로 곱해짐)\n" +
-                    "자동: 1080p 면 75%, 1440p 면 100%. 글자는 2560x1440 때 크기보다 작아지지 않음.\n게임 화면 읽기(RWR·레이더·과속 글자)는 이 설정과 상관없이 실제 해상도에 맞춰 읽습니다.";
+                rHint.Text = Lang.T("지금 화면 ") + sb.Width + "x" + sb.Height + Lang.T(" → HUD 배율 ") + (int)Math.Round(App.ResK * 100) + Lang.T("%  (항목별 크기와 따로 곱해짐)\n") +
+                    Lang.T("자동: 1080p 면 75%, 1440p 면 100%. 글자는 2560x1440 때 크기보다 작아지지 않음.\n게임 화면 읽기(RWR·레이더·과속 글자)는 이 설정과 상관없이 실제 해상도에 맞춰 읽습니다.");
             };
             rMode.SelectedIndex = app.Cfg.ResMode;
             rInfo();
@@ -6142,12 +8808,12 @@ namespace WtHud
 
             // ---- 맨 아래 ----
             // 플랩 단계: 지금(마지막으로) 탄 기체에 맞게 고름, 기체별로 기억
-            Label fl = new Label(); fl.Text = "플랩 단계"; fl.ForeColor = CSub; fl.SetBounds(30, 540, 140, 30); fl.TextAlign = ContentAlignment.MiddleLeft;
-            ComboBox fMode = new ComboBox(); Dark(fMode); fMode.DropDownStyle = ComboBoxStyle.DropDownList; fMode.SetBounds(176, 540, 290, 30);
-            fMode.Items.Add("자동");   // 0 = 자동, 1~4 = App.FlapSets 0~3
+            Label fl = new Label(); fl.Text = Lang.T("플랩 단계"); fl.ForeColor = CSub; fl.SetBounds(30, 492, 140, 30); fl.TextAlign = ContentAlignment.MiddleLeft;
+            ComboBox fMode = new ComboBox(); Dark(fMode); fMode.DropDownStyle = ComboBoxStyle.DropDownList; fMode.SetBounds(176, 492, 290, 30);
+            fMode.Items.Add(Lang.T("자동"));   // 0 = 자동, 1~4 = App.FlapSets 0~3
             foreach (string nm in App.FlapSetNames) fMode.Items.Add(nm);
-            Label fTypeL = new Label(); fTypeL.ForeColor = CMuted; fTypeL.SetBounds(476, 540, 420, 30); fTypeL.TextAlign = ContentAlignment.MiddleLeft;
-            Label fh2 = new Label(); fh2.ForeColor = CMuted; fh2.SetBounds(30, 576, 820, 44); fh2.Text = "플랩 키를 누를 때 이 순서로 바뀝니다. 자동 = 기체 자료(WTRTI)에 전투 플랩이 있으면 접힘 · 전투 · 이륙, 없으면 접힘 · 이륙. 직접 고르면 그 기체만 따로 기억";
+            Label fTypeL = new Label(); fTypeL.ForeColor = CMuted; fTypeL.SetBounds(476, 492, 390, 30); fTypeL.TextAlign = ContentAlignment.MiddleLeft;
+            Label fh2 = new Label(); fh2.ForeColor = CMuted; fh2.Font = hf; fh2.SetBounds(30, 526, 830, 54); fh2.Text = Lang.T("플랩 키를 누를 때 이 순서로 바뀝니다. 자동 = 기체 자료(WTRTI)에 전투 플랩이 있으면 접힘 · 전투 · 이륙, 없으면 접힘 · 이륙. 직접 고르면 그 기체만 따로 기억");
             string fType = null; bool fSync = false;
             Action fRefresh = delegate
             {
@@ -6157,7 +8823,7 @@ namespace WtHud
                 fMode.Enabled = !string.IsNullOrEmpty(vt);
                 int fm0;
                 bool manual = !string.IsNullOrEmpty(vt) && app.Cfg.FlapModes.TryGetValue(vt, out fm0);
-                fTypeL.Text = string.IsNullOrEmpty(vt) ? "아직 탄 기체 없음 (출격하면 고를 수 있음)" : "이 기체: " + vt + (manual ? "" : "  →  " + App.FlapSetNames[App.AutoFlapMode(vt)]);
+                fTypeL.Text = string.IsNullOrEmpty(vt) ? Lang.T("아직 탄 기체 없음 (출격하면 고를 수 있음)") : Lang.T("이 기체: ") + vt + (manual ? "" : "  →  " + App.FlapSetNames[App.AutoFlapMode(vt)]);
                 fMode.SelectedIndex = manual ? app.FlapModeOf(vt) + 1 : 0;
                 fSync = false;
             };
@@ -6174,8 +8840,8 @@ namespace WtHud
 
             Panel bot = new Panel(); bot.SetBounds(0, 660, 1060, 60); bot.BackColor = CBg;
             bot.Paint += delegate (object s, PaintEventArgs e) { using (Pen p = new Pen(CLine)) e.Graphics.DrawLine(p, 0, 0, 1060, 0); };
-            Dark(hideBtn, false); hideBtn.SetBounds(640, 12, 240, 36); hideBtn.Text = "창 닫기 (HUD는 계속 켜짐)";
-            Dark(quitBtn, false); quitBtn.SetBounds(890, 12, 154, 36); quitBtn.Text = "HUD 끝내기";
+            Dark(hideBtn, false); hideBtn.SetBounds(640, 12, 240, 36); hideBtn.Text = Lang.T("창 닫기 (HUD는 계속 켜짐)");
+            Dark(quitBtn, false); quitBtn.SetBounds(890, 12, 154, 36); quitBtn.Text = Lang.T("HUD 끝내기");
             quitBtn.ForeColor = Color.FromArgb(255, 138, 138); quitBtn.FlatAppearance.BorderColor = Color.FromArgb(90, 42, 42);
             bot.Controls.AddRange(new Control[] { hideBtn, quitBtn });
 
@@ -6184,7 +8850,7 @@ namespace WtHud
             ShowPage(0);
 
 
-            foreach (float f in Sizes) { selSize.Items.Add("크기 " + (int)Math.Round(f * 100) + "%"); allSize.Items.Add((int)Math.Round(f * 100) + " %"); }
+            foreach (float f in Sizes) { selSize.Items.Add(Lang.T("크기 ") + (int)Math.Round(f * 100) + "%"); allSize.Items.Add((int)Math.Round(f * 100) + " %"); }
             backdrop.Items.AddRange(BdNames);
             outline.Items.AddRange(OlNames);
             foreach (float f in TxValues) textSize.Items.Add((int)Math.Round(f * 100) + " %");
@@ -6227,7 +8893,7 @@ namespace WtHud
                 if (it == null) return;
                 ContextMenuStrip cm = new ContextMenuStrip();
                 App.AddColorItems(cm.Items, delegate (Color c) { it.Cfg.Col = c; app.Save(); }, delegate { return app.ColorOf(it); });
-                cm.Items.Add(new ToolStripMenuItem("전체 색 따르기", null, delegate { it.Cfg.Col = null; app.Save(); }));
+                cm.Items.Add(new ToolStripMenuItem(Lang.T("전체 색 따르기"), null, delegate { it.Cfg.Col = null; app.Save(); }));
                 cm.Show(selColor, new Point(0, selColor.Height));
             };
             allColor.Click += delegate
@@ -6302,11 +8968,11 @@ namespace WtHud
                     if (app.Cfg.Backdrop == 0) app.Cfg.Backdrop = 130; // 배경이 "없음"이면 보이도록 켬
                     app.Save();
                 };
-                cm.Items.Add(new ToolStripMenuItem("자동 (글자 색에 맞춰 검정/흰색)", null, delegate { app.Cfg.BackColor = null; app.Save(); }));
-                cm.Items.Add(new ToolStripMenuItem("검정", App.Swatch(Color.Black), delegate { setBg(Color.Black); }));
-                cm.Items.Add(new ToolStripMenuItem("짙은 남색", App.Swatch(Color.FromArgb(10, 20, 50)), delegate { setBg(Color.FromArgb(10, 20, 50)); }));
-                cm.Items.Add(new ToolStripMenuItem("짙은 초록", App.Swatch(Color.FromArgb(10, 40, 20)), delegate { setBg(Color.FromArgb(10, 40, 20)); }));
-                cm.Items.Add(new ToolStripMenuItem("회색", App.Swatch(Color.FromArgb(90, 90, 90)), delegate { setBg(Color.FromArgb(90, 90, 90)); }));
+                cm.Items.Add(new ToolStripMenuItem(Lang.T("자동 (글자 색에 맞춰 검정/흰색)"), null, delegate { app.Cfg.BackColor = null; app.Save(); }));
+                cm.Items.Add(new ToolStripMenuItem(Lang.T("검정"), App.Swatch(Color.Black), delegate { setBg(Color.Black); }));
+                cm.Items.Add(new ToolStripMenuItem(Lang.T("짙은 남색"), App.Swatch(Color.FromArgb(10, 20, 50)), delegate { setBg(Color.FromArgb(10, 20, 50)); }));
+                cm.Items.Add(new ToolStripMenuItem(Lang.T("짙은 초록"), App.Swatch(Color.FromArgb(10, 40, 20)), delegate { setBg(Color.FromArgb(10, 40, 20)); }));
+                cm.Items.Add(new ToolStripMenuItem(Lang.T("회색"), App.Swatch(Color.FromArgb(90, 90, 90)), delegate { setBg(Color.FromArgb(90, 90, 90)); }));
                 App.AddColorItems(cm.Items, setBg, delegate { return app.Cfg.BackColor.HasValue ? app.Cfg.BackColor.Value : Color.Black; });
                 cm.Show(bgColor, new Point(0, bgColor.Height));
             };
@@ -6352,14 +9018,14 @@ namespace WtHud
 
         // 항목 표 묶음: {묶음 이름, 항목 아이디...}
         static readonly string[][] Groups = {
-            new string[] { "속도", "ias_kmh", "ias_mph", "ias_kt", "tas_kmh", "tas_mph", "tas_kt", "gs_kmh", "mach" },
-            new string[] { "고도·방위", "alt_m", "alt_ft", "ralt_m", "hdg" },
-            new string[] { "자세·기동", "fpa", "nose", "aoa", "aos", "roll", "pitch", "vy", "vy_fpm", "g", "accel", "rollrate", "turnrate", "turnrad", "energy", "sep" },
-            new string[] { "연료", "fuel_kg", "fuel_pct", "fuel_time", "range", "ab_time" },
-            new string[] { "엔진", "thr", "rpm", "power", "thrust", "efficiency", "prop_pitch", "manifold", "head_temp", "oil_temp", "water_temp", "mixture", "radiator" },
-            new string[] { "조종면·기어", "flaps_state", "airbrake_state", "aoa_lim", "flaps", "gear", "airbrake", "aileron", "elevator", "rudder" },
-            new string[] { "적기", "enemy_near", "ring" },
-            new string[] { "귀환", "home_km", "ar_base" } };
+            new string[] { Lang.T("속도"), "ias_kmh", "ias_mph", "ias_kt", "tas_kmh", "tas_mph", "tas_kt", "gs_kmh", "mach" },
+            new string[] { Lang.T("고도·방위"), "alt_m", "alt_ft", "ralt_m", "hdg" },
+            new string[] { Lang.T("자세·기동"), "fpa", "nose", "aoa", "aos", "roll", "pitch", "vy", "vy_fpm", "g", "accel", "rollrate", "turnrate", "turnrad", "energy", "sep" },
+            new string[] { Lang.T("연료"), "fuel_kg", "fuel_pct", "fuel_time", "range", "ab_time" },
+            new string[] { Lang.T("엔진"), "thr", "rpm", "power", "thrust", "efficiency", "prop_pitch", "manifold", "head_temp", "oil_temp", "water_temp", "mixture", "radiator" },
+            new string[] { Lang.T("조종면·기어"), "flaps_state", "airbrake_state", "aoa_lim", "flaps", "gear", "airbrake", "aileron", "elevator", "rudder" },
+            new string[] { Lang.T("적기"), "enemy_near", "ring", "tws_scan" },
+            new string[] { Lang.T("귀환"), "home_km", "ar_base" } };
 
         static bool InGroups(string id)
         {
@@ -6405,7 +9071,7 @@ namespace WtHud
             string nm = "   " + x.Name;
             if (x.Unit.Length > 0 && x.Unit != "°" && !x.TimeFmt) nm += " (" + x.Unit + ")";
             row.Cells[CName].Value = nm;
-            row.Cells[CMode].Value = "이상";
+            row.Cells[CMode].Value = Lang.T("이상");
             if (x.Graphic == null) Blank(row, CGfx);
             if (!x.TextOk) { Blank(row, CText); Blank(row, CNow); Blank(row, CAlert); Blank(row, CMode); Blank(row, CLimit); }
         }
@@ -6422,7 +9088,7 @@ namespace WtHud
                 string kid = ((IndDef)row.Tag).Id;
                 Keys kk = GetKey(kid);
                 bool none = kk == Keys.None, cap = keyCap == kid;
-                string kt = cap ? "키 누르기…" : none ? "키 정하기" : KeyName(kk);
+                string kt = cap ? Lang.T("키 누르기…") : none ? Lang.T("키 정하기") : KeyName(kk);
                 Color kc = cap ? CAccent : none ? CMuted : CAccentText;
                 using (SolidBrush bb = new SolidBrush(CField)) e.Graphics.FillRectangle(bb, b);
                 using (Pen kp = new Pen(cap ? CAccent : CLine2)) e.Graphics.DrawRectangle(kp, b);
@@ -6452,7 +9118,7 @@ namespace WtHud
             e.Handled = true;
         }
 
-        void ShowPage(int i)
+        public void ShowPage(int i)
         {
             for (int k = 0; k < pages.Count; k++) pages[k].Visible = k == i;
             for (int k = 0; k < navBtns.Count; k++)
@@ -6493,7 +9159,7 @@ namespace WtHud
         {
             Panel p = new Panel(); p.SetBounds(20, 10, 839, 56); p.BackColor = CBg;
             Label a = new Label(); a.Text = t; a.Font = new Font("Malgun Gothic", 14f, FontStyle.Bold); a.ForeColor = Color.White; a.SetBounds(0, 2, 839, 28);
-            Label b = new Label(); b.Text = sub; b.ForeColor = CMuted; b.Font = new Font("Malgun Gothic", 9f); b.SetBounds(1, 32, 839, 20);
+            Label b = new Label(); b.Text = sub; b.ForeColor = CMuted; b.Font = new Font("Malgun Gothic", 9f); b.SetBounds(1, 32, 838, 20);
             p.Controls.AddRange(new Control[] { a, b });
             return p;
         }
@@ -6563,14 +9229,14 @@ namespace WtHud
         void ShowTextOrder()
         {
             Form f = new Form();
-            f.Text = "글자 그룹·순서"; f.FormBorderStyle = FormBorderStyle.FixedDialog; f.MaximizeBox = false; f.MinimizeBox = false;
+            f.Text = Lang.T("글자 그룹·순서"); f.FormBorderStyle = FormBorderStyle.FixedDialog; f.MaximizeBox = false; f.MinimizeBox = false;
             f.ShowInTaskbar = false; f.StartPosition = FormStartPosition.CenterParent; f.ClientSize = new Size(580, 528);
             f.BackColor = CBg; f.ForeColor = CFg; f.Font = Font;
-            Label gl = new Label(); gl.Text = "그룹"; gl.ForeColor = CSub; gl.SetBounds(16, 16, 50, 28); gl.TextAlign = ContentAlignment.MiddleLeft;
+            Label gl = new Label(); gl.Text = Lang.T("그룹"); gl.ForeColor = CSub; gl.SetBounds(16, 16, 50, 28); gl.TextAlign = ContentAlignment.MiddleLeft;
             ComboBox gBox = new ComboBox(); Dark(gBox); gBox.DropDownStyle = ComboBoxStyle.DropDownList; gBox.SetBounds(70, 16, 150, 30);
-            for (int g = 1; g <= Settings.TextGroups; g++) gBox.Items.Add("그룹 " + g);
+            for (int g = 1; g <= Settings.TextGroups; g++) gBox.Items.Add(Lang.T("그룹 ") + g);
             Label gh = new Label(); gh.ForeColor = CMuted; gh.SetBounds(232, 14, 340, 36); gh.TextAlign = ContentAlignment.MiddleLeft;
-            gh.Text = "그룹마다 HUD에 상자가 따로 생깁니다.\n편집 모드(F8)에서 상자를 끌어 옮기세요.";
+            gh.Text = Lang.T("그룹마다 HUD에 상자가 따로 생깁니다.\n편집 모드(F8)에서 상자를 끌어 옮기세요.");
             ListBox lb = new ListBox(); lb.SetBounds(16, 60, 350, 400); lb.BackColor = CField; lb.ForeColor = CFg; lb.BorderStyle = BorderStyle.FixedSingle;
             lb.DrawMode = DrawMode.OwnerDrawFixed; lb.ItemHeight = 30; lb.IntegralHeight = false;
             lb.DrawItem += delegate (object s, DrawItemEventArgs e)
@@ -6582,18 +9248,18 @@ namespace WtHud
                 string nm = (e.Index + 1) + ".  " + x.Name + (x.Unit.Length > 0 && x.Unit != "°" && !x.TimeFmt ? " (" + x.Unit + ")" : "");
                 TextRenderer.DrawText(e.Graphics, nm, lb.Font, new Rectangle(e.Bounds.X + 10, e.Bounds.Y, e.Bounds.Width - 10, e.Bounds.Height), on ? CAccentText : CFg, TextFormatFlags.VerticalCenter | TextFormatFlags.Left);
             };
-            Label empty = new Label(); empty.Text = "이 그룹에 켜진 글자 항목이 없습니다.\n표시 항목 표에서 \"글자\"를 켜고, 아래 \"옮기기\"로 이 그룹에 넣으세요."; empty.ForeColor = CMuted;
+            Label empty = new Label(); empty.Text = Lang.T("이 그룹에 켜진 글자 항목이 없습니다.\n표시 항목 표에서 \"글자\"를 켜고, 아래 \"옮기기\"로 이 그룹에 넣으세요."); empty.ForeColor = CMuted;
             empty.SetBounds(28, 80, 330, 60); empty.BackColor = CField;
             Button up = new Button(), dn = new Button(), top = new Button(), bot = new Button(), mv = new Button(), close = new Button();
-            Dark(up, false); up.Text = "▲ 위로"; up.SetBounds(380, 60, 184, 36);
-            Dark(dn, false); dn.Text = "▼ 아래로"; dn.SetBounds(380, 102, 184, 36);
-            Dark(top, false); top.Text = "맨 위로"; top.SetBounds(380, 150, 184, 34);
-            Dark(bot, false); bot.Text = "맨 아래로"; bot.SetBounds(380, 190, 184, 34);
-            Label ml = new Label(); ml.Text = "고른 항목을"; ml.ForeColor = CSub; ml.SetBounds(380, 246, 184, 24);
+            Dark(up, false); up.Text = Lang.T("▲ 위로"); up.SetBounds(380, 60, 184, 36);
+            Dark(dn, false); dn.Text = Lang.T("▼ 아래로"); dn.SetBounds(380, 102, 184, 36);
+            Dark(top, false); top.Text = Lang.T("맨 위로"); top.SetBounds(380, 150, 184, 34);
+            Dark(bot, false); bot.Text = Lang.T("맨 아래로"); bot.SetBounds(380, 190, 184, 34);
+            Label ml = new Label(); ml.Text = Lang.T("고른 항목을"); ml.ForeColor = CSub; ml.SetBounds(380, 246, 184, 24);
             ComboBox toBox = new ComboBox(); Dark(toBox); toBox.DropDownStyle = ComboBoxStyle.DropDownList; toBox.SetBounds(380, 272, 184, 30);
-            for (int g = 1; g <= Settings.TextGroups; g++) toBox.Items.Add("그룹 " + g + "(으)로");
-            Dark(mv, false); mv.Text = "옮기기"; mv.SetBounds(380, 310, 184, 34);
-            Dark(close, true); close.Text = "닫기"; close.SetBounds(450, 476, 114, 36); close.Click += delegate { f.Close(); };
+            for (int g = 1; g <= Settings.TextGroups; g++) toBox.Items.Add(Lang.T("그룹 ") + g + Lang.T("(으)로"));
+            Dark(mv, false); mv.Text = Lang.T("옮기기"); mv.SetBounds(380, 310, 184, 34);
+            Dark(close, true); close.Text = Lang.T("닫기"); close.SetBounds(450, 476, 114, 36); close.Click += delegate { f.Close(); };
             Action fill = delegate
             {
                 int g = gBox.SelectedIndex + 1;
@@ -6646,9 +9312,9 @@ namespace WtHud
         {
             switch (k)
             {
-                case Keys.XButton1: return "마우스 4";
-                case Keys.XButton2: return "마우스 5";
-                case Keys.MButton: return "휠 클릭";
+                case Keys.XButton1: return Lang.T("마우스 4");
+                case Keys.XButton2: return Lang.T("마우스 5");
+                case Keys.MButton: return Lang.T("휠 클릭");
                 case Keys.LShiftKey: return "Shift";
                 case Keys.LControlKey: return "Ctrl";
                 case Keys.LMenu: return "Alt";
@@ -6680,7 +9346,7 @@ namespace WtHud
             base.OnHandleCreated(e);
             int one = 1;
             try { DwmSetWindowAttribute(Handle, 20, ref one, 4); } catch { }   // 창 제목 줄도 어둡게
-            try { SendMessage(search.Handle, 0x1501, new IntPtr(1), "항목 찾기  (예: 속도, 연료)"); } catch { }
+            try { SendMessage(search.Handle, 0x1501, new IntPtr(1), Lang.T("항목 찾기  (예: 속도, 연료)")); } catch { }
         }
 
         void AddCol(DataGridViewColumn c, string head, int w, bool ro)
@@ -6723,7 +9389,7 @@ namespace WtHud
                 if (it != null) it.Cfg.Visible = v is bool && (bool)v;
             }
             else if (e.ColumnIndex == CAlert && IsCheck(row, CAlert)) { c.Alert = v is bool && (bool)v; grid.InvalidateRow(e.RowIndex); }
-            else if (e.ColumnIndex == CMode) c.Above = !"이하".Equals(v);
+            else if (e.ColumnIndex == CMode) c.Above = !Lang.T("이하").Equals(v);
             else if (e.ColumnIndex == CLimit)
             {
                 string t = v == null ? "" : v.ToString().Trim().Replace(',', '.');
@@ -6735,7 +9401,7 @@ namespace WtHud
                     syncing = true;
                     row.Cells[CLimit].Value = double.IsNaN(c.Limit) ? "" : c.Limit.ToString("0.###", CultureInfo.InvariantCulture);
                     syncing = false;
-                    MessageBox.Show("기준값은 숫자로 넣어 주세요.", "WT HUD");
+                    MessageBox.Show(Lang.T("기준값은 숫자로 넣어 주세요."), "WT HUD");
                     return;
                 }
             }
@@ -6776,7 +9442,7 @@ namespace WtHud
             syncing = true;
             try
             {
-                selLabel.Text = sel == null ? "항목을 고르세요" : "선택: " + sel.Title;
+                selLabel.Text = sel == null ? Lang.T("항목을 고르세요") : Lang.T("선택: ") + sel.Title;
                 selColor.Enabled = selSize.Enabled = sel != null;
                 Image oi = selColor.Image;
                 selColor.Image = sel == null ? null : App.Swatch(app.ColorOf(sel));
@@ -6801,7 +9467,7 @@ namespace WtHud
                     if (IsCheck(row, CAlert))
                     {
                         SetCell(row.Cells[CAlert], c.Alert);
-                        SetCell(row.Cells[CMode], c.Above ? "이상" : "이하");
+                        SetCell(row.Cells[CMode], c.Above ? Lang.T("이상") : Lang.T("이하"));
                         SetCell(row.Cells[CLimit], double.IsNaN(c.Limit) ? "" : c.Limit.ToString("0.###", CultureInfo.InvariantCulture));
                     }
                 }
@@ -6824,7 +9490,7 @@ namespace WtHud
                 bgColor.Image = App.Swatch(app.Cfg.BackColor.HasValue ? app.Cfg.BackColor.Value : Painter.Halo(app.Cfg.Color, 255));
                 if (ob != null) ob.Dispose();
                 editBtn.Checked = app.Editing;
-                editBtn.Text = app.Editing ? "편집 끝내기 (" + app.Cfg.Hotkey + ")" : "편집 모드 (" + app.Cfg.Hotkey + ")";
+                editBtn.Text = app.Editing ? Lang.T("편집 끝내기 (") + app.Cfg.Hotkey + ")" : Lang.T("편집 모드 (") + app.Cfg.Hotkey + ")";
                 hideFg.Checked = app.Cfg.HideWhenNotFocused;
                 openStart.Checked = app.Cfg.ShowWindowOnStart;
                     rwrMsl.Checked = app.Cfg.RwrMissile;
@@ -6833,7 +9499,7 @@ namespace WtHud
                 radTr.Checked = app.Cfg.RadarTrack;
                 radRange.SelectedIndex = NearestD(RadarRanges, app.Cfg.RadarRangeKm);
                 previewBtn.Checked = app.PreviewOn;
-                previewBtn.Text = app.PreviewOn ? "미리보기 끄기" : "미리보기";
+                previewBtn.Text = app.PreviewOn ? Lang.T("미리보기 끄기") : Lang.T("미리보기");
                 UpdateStatus();
                 UpdateNow();
             }
@@ -6864,10 +9530,10 @@ namespace WtHud
         void UpdateStatus()
         {
             HudData d = app.Current;
-            if (app.Editing) { status.Text = "●  편집 중 · HUD 상자를 끌어서 옮기세요 (오른쪽 클릭 = 색·크기)"; status.ForeColor = Color.FromArgb(255, 170, 70); }
-            else if (!d.Connected) { status.Text = "●  게임 연결 안 됨"; status.ForeColor = CMuted; }
-            else if (d.Valid) { status.Text = "●  비행 중 · HUD 표시 중"; status.ForeColor = CAccent; }
-            else { status.Text = "●  격납고 대기 중 · 전투에 들어가면 HUD가 나옵니다"; status.ForeColor = Color.FromArgb(130, 190, 255); }
+            if (app.Editing) { status.Text = Lang.T("●  편집 중 · HUD 상자를 끌어서 옮기세요 (오른쪽 클릭 = 색·크기)"); status.ForeColor = Color.FromArgb(255, 170, 70); }
+            else if (!d.Connected) { status.Text = Lang.T("●  게임 연결 안 됨"); status.ForeColor = CMuted; }
+            else if (d.Valid) { status.Text = Lang.T("●  비행 중 · HUD 표시 중"); status.ForeColor = CAccent; }
+            else { status.Text = Lang.T("●  격납고 대기 중 · 전투에 들어가면 HUD가 나옵니다"); status.ForeColor = Color.FromArgb(130, 190, 255); }
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -6884,6 +9550,405 @@ namespace WtHud
         }
     }
 
+    // ---------------- 언어 (한국어 / 영어) ----------------
+    // 화면 문구는 모두 Lang.T("한글") 로 감쌈. ini 의 language=en 이면 아래 표의 영어로 바꿈. 새 문구를 넣으면 표에도 한 줄 넣을 것 (없으면 한글 그대로 나옴)
+    // 문구를 켜질 때 한 번만 읽는 곳이 많아서, 언어를 바꾸면 HUD 가 스스로 다시 켜짐 (App.Restart)
+    static class Lang
+    {
+        public static readonly bool En = ReadEn();
+        static bool ReadEn()
+        {
+            try
+            {
+                string f = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "WT_HUD.ini");
+                if (File.Exists(f)) foreach (string l in File.ReadAllLines(f)) if (l.Trim() == "language=en") return true;
+            }
+            catch { }
+            return false;
+        }
+        public static string T(string k) { string v; return En && Table.TryGetValue(k, out v) ? v : k; }
+        public static readonly Dictionary<string, string> Table = new Dictionary<string, string>
+        {
+            { "RWR 화면 (게임 RWR 복사)", "RWR screen (copy of game RWR)" },
+            { "게임 RWR이 여기에 그대로 나옴", "The game RWR is shown here as is" },
+            { "블랙아웃 게이지 (조준점 아래)", "Blackout gauge (below crosshair)" },
+            { "과속 속도 (조준점 아래)", "Overspeed (below crosshair)" },
+            { "부서짐까지 ", "Breaks in " },
+            { "부서짐 ≈", "Breaks ≈" },
+            { "기체 파괴 속도 미입력 (설정 > 기체별 표)", "No break speed set (Settings > Alerts)" },
+            { "TWS 확대 (락온 표적 중심)", "TWS zoom (around locked target)" },
+            { "세로 ±", "Height ±" },
+            { "락온하면 표적 둘레를 확대", "Zooms in around the target on lock" },
+            { "방위 눈금", "Heading scale" },
+            { "북", "N" },
+            { "동", "E" },
+            { "남", "S" },
+            { "서", "W" },
+            { "방위 ---", "HDG ---" },
+            { "속도 눈금", "Speed scale" },
+            { "속도 km/h", "Speed km/h" },
+            { "고도 눈금", "Altitude scale" },
+            { "고도 m", "Alt m" },
+            { "상승각", "Flight path angle" },
+            { "기수 ", "Nose " },
+            { "경로 ", "Path " },
+            { "비행장 하늘 표시 (AR)", "Airfields in the sky (AR)" },
+            { "비행장 하늘 표시 ", "Airfields in the sky " },
+            { "노치 (왼쪽)", "Notch (left)" },
+            { "노치 (오른쪽)", "Notch (right)" },
+            { "노치", "Notch" },
+            { "TWS 레이더 범위 (BETA)", "TWS radar area (BETA)" },
+            { "귀환 게이지", "Return gauge" },
+            { "여유 ---", "Spare ---" },
+            { "여유 +", "Spare +" },
+            { "부족 −", "Short −" },
+            { "도착 ", "ETA " },
+            { "기지 ", "Base " },
+            { "가능 ", "Range " },
+            { "귀환  ", "Return  " },
+            { "적기 방향 링", "Enemy direction ring" },
+            { "원 테두리를 끌면 크기 · 빈 곳을 끌면 이동  (", "Drag the edge to resize · drag inside to move  (" },
+            { "AB 켜면 계산", "Turn AB on" },
+            { "계기판 속도계가 보여 주는 속도입니다.\n공기를 얼마나 세게 받는지를 나타내서, 기체 파괴 속도·실속 속도·조종이 무거워지는 정도가 모두 이 속도 기준입니다.\n높이 올라갈수록 실제 속도(TAS)보다 낮게 나옵니다.\n그림을 켜면 속도 창이 나오고, 기체 파괴 속도에 가까워지면 빨갛게 경고합니다.", "The speed shown on the cockpit speedometer.\nIt reflects how hard the air hits the aircraft, so break speed, stall speed and stiff controls all depend on it.\nThe higher you fly, the lower it reads compared with true speed (TAS).\nTurn on Graphic for a speed window that warns in red near the break speed." },
+            { "공기에 대한 실제 속도입니다.\n낮은 곳에서는 지시속도(IAS)와 거의 같고, 높이 올라갈수록 IAS보다 커집니다.\n적에게 다가가는 속도나 미사일이 닿는 거리를 생각할 때는 이 속도가 맞습니다.", "Your real speed through the air.\nClose to indicated speed (IAS) down low, and higher than IAS as you climb.\nUse this one when thinking about closing speed or missile reach." },
+            { "땅 위를 수평으로 나아가는 속도입니다.\n실제 속도(TAS)에서 위아래로 움직이는 부분을 뺀 값이라, 급상승·급강하 중에는 TAS보다 작습니다.", "Your horizontal speed over the ground.\nIt leaves out the up and down part of true speed (TAS), so it is lower than TAS in steep climbs and dives." },
+            { "소리 속도의 몇 배인지입니다. 1.00을 넘으면 초음속입니다.\n높이 올라갈수록 같은 km/h에서도 마하가 커집니다.", "How many times the speed of sound. Above 1.00 is supersonic.\nThe same km/h gives a higher Mach number the higher you fly." },
+            { "바다 높이(해수면)를 기준으로 한 내 높이입니다.", "Your height above sea level." },
+            { "바로 아래 땅이나 바다까지의 높이입니다.\n산 위를 날 때는 고도보다 작게 나와서, 낮게 날 때 땅에 부딪히지 않게 보는 값입니다.\n(레이더 고도계가 있는 기체만 나옵니다)", "Height above the ground or water right below you.\nLower than altitude over mountains, so watch it when flying low.\n(Only on aircraft with a radar altimeter)" },
+            { "기수가 향한 방위입니다.\n0 = 북, 90 = 동, 180 = 남, 270 = 서", "The direction the nose points.\n0 = north, 90 = east, 180 = south, 270 = west" },
+            { "기체가 실제로 움직이는 방향이 수평에서 몇 도 위·아래인지입니다.\n+ 이면 올라가는 중, - 이면 내려가는 중입니다.\n그림을 켜면 화면에 비행 경로 표시가 나옵니다.", "How many degrees above or below the horizon the aircraft is really moving.\n+ means climbing, - means descending.\nTurn on Graphic to show the flight path marker on screen." },
+            { "기수가 수평에서 몇 도 들려 있는지입니다. (상승각 + 받음각으로 계산)\n기수는 위를 보는데 상승각이 작으면, 공기를 세게 받으며 미끄러지듯 날고 있다는 뜻입니다.", "How many degrees the nose is above the horizon. (flight path angle + angle of attack)\nIf the nose is up but the path angle is small, the aircraft is mushing through the air." },
+            { "기수 방향과 실제로 나아가는 방향의 차이입니다.\n크게 당길수록 커지고, 선회는 잘 되지만 속도가 빨리 떨어집니다.\n너무 커지면 실속(날개가 힘을 잃음)합니다.", "The angle between where the nose points and where you are really going.\nIt grows as you pull harder: you turn better but lose speed fast.\nToo much and the aircraft stalls (the wings lose lift)." },
+            { "기체가 옆으로 미끄러지며 나는 각도입니다.\n러더를 밟거나 비틀어 날 때 커집니다. 0에 가까울수록 깔끔하게 나는 것입니다.", "How far the aircraft is slipping sideways.\nIt grows when you use the rudder or fly crossed. Closer to 0 is cleaner." },
+            { "날개가 좌우로 기울어진 각도입니다. (게임 계기의 자세계 값 · 일부 기체만 나옵니다)", "How far the wings are banked. (from the in-game attitude indicator · some aircraft only)" },
+            { "기수가 위아래로 들린 각도입니다. (게임 계기의 자세계 값 · 일부 기체만 나옵니다)", "How far the nose is up or down. (from the in-game attitude indicator · some aircraft only)" },
+            { "1초(또는 1분)에 얼마나 올라가는지입니다. - 이면 내려가는 중입니다.", "How fast you climb per second (or minute). - means descending." },
+            { "몸과 기체가 받는 힘이 평소(1G)의 몇 배인지입니다.\n수평으로 날면 1G, 세게 당길수록 커집니다.\n너무 크면 조종사가 기절하거나 날개가 부러질 수 있습니다.\n그림을 켜면 블랙아웃 게이지가 나옵니다. 편집 모드에서 게이지를 우클릭하면 가로/세로를 바꿀 수 있습니다.", "How many times normal weight (1G) you and the aircraft feel.\nLevel flight is 1G, and it grows the harder you pull.\nToo much can knock out the pilot or break the wings.\nTurn on Graphic for the blackout gauge. In edit mode, right-click the gauge to make it horizontal or vertical." },
+            { "1초에 속도가 얼마나 빨라지는지입니다. - 이면 느려지는 중입니다.", "How fast you gain speed each second. - means slowing down." },
+            { "1초에 몇 도씩 옆으로 구르는지입니다.", "How many degrees you roll per second." },
+            { "1초에 몇 도씩 방향을 바꾸는지입니다. 클수록 빨리 돌아갑니다.\n지금 G와 속도로 계산합니다.", "How many degrees you turn per second. Higher is a faster turn.\nCalculated from current G and speed." },
+            { "지금처럼 돌 때 그리는 원의 반지름입니다. 작을수록 좁게 돌아갑니다.", "The radius of the circle you are flying now. Smaller is a tighter turn." },
+            { "높이와 속도를 합친 에너지입니다. (무게 1kg당)\n클수록 싸울 때 쓸 수 있는 여유(올라가거나 빨라질 힘)가 많습니다.", "Energy from height and speed combined. (per 1 kg of weight)\nThe higher it is, the more you have to spend in a fight." },
+            { "지금 에너지(높이+속도)가 늘고 있는지 줄고 있는지입니다.\n+ 이면 이대로 계속 빨라지거나 올라갈 수 있고, - 이면 속도나 높이를 잃고 있습니다.", "Whether your energy (height + speed) is rising or falling.\n+ means you can keep speeding up or climbing, - means you are losing speed or height." },
+            { "스로틀을 얼마나 밀었는지입니다. 100%를 넘으면 WEP·애프터버너입니다.", "How far the throttle is pushed. Above 100% is WEP / afterburner." },
+            { "플랩이 얼마나 내려와 있는지입니다. (0% = 접힘)", "How far the flaps are down. (0% = up)" },
+            { "랜딩기어가 얼마나 내려와 있는지입니다. (0% = 접힘, 100% = 다 내려옴)", "How far the landing gear is down. (0% = up, 100% = fully down)" },
+            { "에어브레이크가 얼마나 펴져 있는지입니다.", "How far the airbrake is open." },
+            { "플랩이 어느 단계인지 보여 줍니다: 접힘 / 전투 / 이륙 / 착륙.\n그림 칸에 키를 정하면 그 키를 누를 때마다 접힘 → 전투 → 이륙 → 착륙 → 접힘 순서로 바뀝니다 (출격할 때 접힘).\n기체마다 있는 단계가 다르면 설정 > 기타 > 플랩 단계에서 그 기체에 맞게 고릅니다 (예: 접힘 · 이륙).\n키를 안 정하면 게임이 알려 주는 플랩 % 로 어림합니다 (빠를 때는 게임이 플랩을 올려서 접힘으로 나옴).", "Shows the flap position: Up / Combat / Takeoff / Landing.\nSet a key in the Graphic cell and each press steps Up → Combat → Takeoff → Landing → Up (Up at spawn).\nIf an aircraft has fewer steps, pick its set in Settings > Other > Flap steps (e.g. Up · Takeoff).\nWithout a key it is guessed from the flap % the game reports (at high speed the game raises the flaps, so it shows Up)." },
+            { "게임의 받음각 제한이 켜져 있는지 보여 줍니다.\n게임은 이 값을 알려 주지 않아서, 이 줄의 그림 칸에 정한 키를 누를 때마다 켜짐↔꺼짐을 바꿔 기억합니다.\n그림 칸을 누르고 게임에서 쓰는 키를 누르면 정해집니다 (Esc 취소, Delete 지우기).\n출격할 때마다 \"기타\" 탭에 정한 처음 상태로 돌아갑니다. 키를 안 정하면 --- 로 나옵니다.", "Shows whether the in-game AoA limiter is on.\nThe game does not report it, so the HUD flips On↔Off each time you press the key set in the Graphic cell of this row.\nClick the Graphic cell, then press the key you use in the game (Esc = cancel, Delete = clear).\nIt returns to the start state set in the \"Other\" tab at every spawn. Without a key it shows ---." },
+            { "에어브레이크가 접혀 있는지 펼쳐져 있는지 보여 줍니다.\n그림 칸에 키를 정하면 그 키를 누를 때마다 접힘 ↔ 펼침으로 바뀝니다 (출격할 때 접힘).\n키를 안 정하면 게임이 알려 주는 값으로 보여 주고, 펼쳐져 있으면 몇 % 펴졌는지도 나옵니다.", "Shows whether the airbrake is closed or open.\nSet a key in the Graphic cell and each press switches Closed ↔ Open (Closed at spawn).\nWithout a key it uses the value the game reports, and also shows how many % it is open." },
+            { "조종면(에일러론·엘리베이터·러더)이 얼마나 움직였는지입니다.", "How far the control surface (aileron, elevator, rudder) has moved." },
+            { "엔진 회전수입니다.", "Engine revolutions per minute." },
+            { "엔진 출력(마력)입니다. 엔진이 여러 개면 모두 더한 값입니다. (프로펠러기)", "Engine power (hp), added up for all engines. (propeller aircraft)" },
+            { "엔진이 미는 힘(kgf)입니다. 엔진이 여러 개면 모두 더한 값입니다. (제트기)", "Engine thrust (kgf), added up for all engines. (jets)" },
+            { "프로펠러가 엔진 힘을 얼마나 잘 쓰고 있는지입니다.", "How well the propeller uses the engine power." },
+            { "프로펠러 날개의 각도입니다.", "The angle of the propeller blades." },
+            { "엔진이 빨아들이는 공기의 압력입니다. (과급기가 있는 피스톤 엔진)", "Pressure of the air going into the engine. (supercharged piston engines)" },
+            { "엔진·오일·냉각수 온도입니다. 너무 오르면 엔진이 고장 나니, 라디에이터를 열거나 스로틀을 줄이세요.", "Engine, oil and coolant temperature. Too hot damages the engine, so open the radiator or reduce throttle." },
+            { "연료와 공기를 섞는 비율입니다.", "The fuel and air mixture." },
+            { "라디에이터가 얼마나 열려 있는지입니다. 열수록 잘 식지만 공기 저항이 늘어납니다.", "How far the radiator is open. More open cools better but adds drag." },
+            { "남은 연료입니다.", "Fuel left." },
+            { "지금처럼 연료를 쓰면 연료가 바닥날 때까지 남은 시간입니다.\n스로틀을 잠깐 바꿔도 크게 튀지 않게, 연료 소모량을 10여 초에 걸쳐 천천히 따라갑니다.", "Time until the fuel runs out at the current use.\nFuel use is followed slowly over about 10 seconds, so short throttle changes do not make it jump." },
+            { "지금 속도와 연료 소모로 앞으로 날아갈 수 있는 거리입니다.", "How far you can fly at the current speed and fuel use." },
+            { "애프터버너를 계속 켜 두면 연료가 바닥날 때까지 남은 시간입니다.\n기체마다 애프터버너 연료 소모량을 자동으로 재서 저장합니다. 처음 타는 기체는 애프터버너를 한 번 켜야 계산됩니다.", "Time until the fuel runs out with the afterburner always on.\nAfterburner fuel use is measured and saved for each aircraft. For a new aircraft, use the afterburner once first." },
+            { "미니맵에 보이는 적 중 가장 가까운 적까지의 거리입니다.\n(적기 링·레이더 탭의 \"미니맵 적기 표시\"를 켜야 나옵니다)", "Distance to the closest enemy visible on the minimap.\n(Needs \"Show minimap enemies\" in the Enemy ring · radar tab)" },
+            { "가장 가까운 아군 비행장(활주로 800 m 이상)까지의 거리입니다.\n그림을 켜면 귀환 게이지(초록 = 지금 상태로 갈 수 있는 거리, 흰 눈금 = 비행장까지 거리, 둘 다 0~100 km)가 나옵니다.\n링의 아군 기지(파란 활주로)는 설정 > 적기 링·레이더 > 비행장 표시에서 따로 켜고 끕니다.", "Distance to the closest friendly airfield (runway of 800 m or more).\nTurn on Graphic for the return gauge (green = how far you can fly now, white mark = distance to the airfield, both 0 to 100 km).\nFriendly bases on the ring (blue runway) are set separately in Settings > Enemy ring · radar > Airfield marks." },
+            { "지금 속도(진대기속도)로 가장 가까운 아군 비행장까지 곧장 가면 걸리는 시간입니다.", "Time to fly straight to the closest friendly airfield at the current true speed." },
+            { "남은 연료로 갈 수 있는 거리에서 비행장까지 거리를 뺀 값입니다. - 이면 연료가 모자랍니다.\n그림을 켜면 귀환 게이지가 나옵니다: 초록이 흰 눈금을 넘으면 돌아갈 수 있습니다.\n편집 모드에서 게이지를 우클릭하면 가로/세로를 바꿀 수 있습니다.", "How far your fuel takes you, minus the distance to the airfield. - means not enough fuel.\nTurn on Graphic for the return gauge: if the green passes the white mark, you can make it back.\nIn edit mode, right-click the gauge to make it horizontal or vertical." },
+            { "아군 비행장(파란 활주로)·적 비행장(보라 활주로)·미베(빨간 폭탄)를 게임 화면 속 실제 자리에 거리와 함께 띄웁니다. 아군·적 가까운 곳 2개씩입니다 (아군이 먼저 간 미베는 뺌).\n화면 밖에 있으면 가장자리 화살표로 방향을 알려 줍니다.\n게임 오른쪽 위 나침반의 시야 부채꼴을 읽어서, 시점을 돌려도 따라갑니다.\n그림 스위치로 켜고 끕니다.", "Shows friendly airfields (blue runway), enemy airfields (purple runway) and minibases (red bomb) at their real place on the game screen, with distance. The 2 closest of each side (minibases a teammate will reach first are left out).\nIf one is off screen, an arrow at the edge shows the direction.\nIt reads the view cone on the compass at the top right of the game, so it follows when you look around.\nTurn it on or off with the Graphic switch." },
+            { "화면 가운데 원에 적기 방향과 거리를 표시합니다. (미니맵 정보)\n링 크기·거리 색은 적기 링·레이더 탭에서 바꿉니다.", "Shows enemy direction and distance on a circle in the middle of the screen. (minimap information)\nChange the ring size and distance colors in the Enemy ring · radar tab." },
+            { "TWS 레이더가 훑는 범위를 게임 화면 위에 네모로 그립니다.\n게임 레이더 화면의 격자(좌우)와 왼쪽 괄호(위아래)를 읽어서, 레이더를 움직이면 따라갑니다. (0.2초쯤 늦게)\n범위가 화면 밖이면 가장자리 화살표로 알려 줍니다. 레이더 화면이 안 보이면 나오지 않습니다.\n그림 스위치로 켜고 끕니다.", "Draws a box on the game screen for the area the TWS radar scans.\nIt reads the grid (left/right) and the left bracket (up/down) of the game radar screen, so it follows when you move the radar. (about 0.2 s late)\nIf the area is off screen, an arrow at the edge shows it. Nothing is drawn while the radar screen is hidden.\nTurn it on or off with the Graphic switch." },
+            { "접힘", "Up" },
+            { "전투 ", "Combat " },
+            { "이륙 ", "Takeoff " },
+            { "착륙 ", "Landing " },
+            { "고도", "Altitude" },
+            { "레이더 고도", "Radar altitude" },
+            { "나침반(방위)", "Heading (compass)" },
+            { "지시대기속도(IAS)", "Indicated airspeed (IAS)" },
+            { "노트", "kt" },
+            { "진대기속도(TAS)", "True airspeed (TAS)" },
+            { "수평 속도", "Ground speed" },
+            { "마하", "Mach" },
+            { "받음각", "Angle of attack" },
+            { "옆미끄럼각", "Sideslip angle" },
+            { "롤 각", "Roll angle" },
+            { "피치 각", "Pitch angle" },
+            { "상승각(비행경로)", "Flight path angle" },
+            { "기수각(피치)", "Nose angle (pitch)" },
+            { "상승률", "Climb rate" },
+            { "가속도", "Acceleration" },
+            { "하중 배수(G)", "G load" },
+            { "롤 속도", "Roll rate" },
+            { "선회율", "Turn rate" },
+            { "선회 반경", "Turn radius" },
+            { "비에너지", "Specific energy" },
+            { "비잉여 출력(SEP)", "Excess power (SEP)" },
+            { "스로틀", "Throttle" },
+            { "플랩", "Flaps" },
+            { "랜딩기어", "Landing gear" },
+            { "에어브레이크", "Airbrake" },
+            { "플랩 상태", "Flap position" },
+            { "받음각 제한", "AoA limiter" },
+            { "켜짐", "On" },
+            { "꺼짐", "Off" },
+            { "에어브레이크 상태", "Airbrake state" },
+            { "펼침", "Open" },
+            { "펼침 ", "Open " },
+            { "에일러론", "Aileron" },
+            { "엘리베이터", "Elevator" },
+            { "러더", "Rudder" },
+            { "출력", "Power" },
+            { "마력", "hp" },
+            { "추력", "Thrust" },
+            { "프로펠러 효율", "Propeller efficiency" },
+            { "프로펠러 피치", "Propeller pitch" },
+            { "흡기 압력", "Manifold pressure" },
+            { "엔진 온도", "Engine temperature" },
+            { "오일 온도", "Oil temperature" },
+            { "냉각수 온도", "Coolant temperature" },
+            { "혼합비", "Mixture" },
+            { "라디에이터", "Radiator" },
+            { "연료", "Fuel" },
+            { "연료 남은시간(현재속도)", "Fuel time (current use)" },
+            { "갈 수 있는 거리", "Range left" },
+            { "연료 남은시간(애프터버너)", "Fuel time (afterburner)" },
+            { "가장 가까운 적", "Closest enemy" },
+            { "아군 비행장까지", "To friendly airfield" },
+            { "비행장 도착까지", "Time to airfield" },
+            { "연료 여유 거리", "Spare range" },
+            { "글자 그룹 ", "Text group " },
+            { "채팅 번역", "Chat translation" },
+            { "채팅 번역 대기 중 · Alt + 휠 = 지난 채팅", "Waiting for chat · Alt + wheel = older chat" },
+            { "▼ 새 채팅 ", "▼ New chat: " },
+            { "개 더 (Alt + 휠 아래로)", "more (Alt + wheel down)" },
+            { "[무전] ", "[Radio] " },
+            { "WT HUD - 내 채팅 영어로", "WT HUD - My chat to English" },
+            { "한글로 쓰고 Enter → 영어로 바꿔 복사 · 게임 채팅에서 Ctrl+V · Esc = 닫기", "Type in Korean, Enter → copied in English · Ctrl+V in game chat · Esc = close" },
+            { "번역 중…", "Translating…" },
+            { "번역 실패 (인터넷 확인) · Enter = 다시", "Translation failed (check internet) · Enter = retry" },
+            { "복사 실패: ", "Copy failed: " },
+            { "복사됨 ✓  게임 채팅창을 열고 Ctrl+V", "Copied ✓  Open the game chat and press Ctrl+V" },
+            { "WT HUD - 격자", "WT HUD - Grid" },
+            { "WT HUD - 지도 칸", "WT HUD - Map cells" },
+            { "탱크를 타면 시작합니다", "Starts when you are in a tank" },
+            { "꺼져 있음", "Turned off" },
+            { "지도 그림을 기다리는 중", "Waiting for the map image" },
+            { "미니맵이 안 보임 (다시 찾는 중)", "Minimap not visible (searching again)" },
+            { "미니맵을 못 찾음", "Minimap not found" },
+            { "미니맵 찾는 중", "Searching for the minimap" },
+            { "미니맵 찾음 (", "Minimap found (" },
+            { "배 확대", "x zoom" },
+            { "WT HUD - 지상전 미니맵", "WT HUD - Ground minimap" },
+            { "초록", "Green" },
+            { "노랑", "Yellow" },
+            { "하늘", "Sky blue" },
+            { "흰색", "White" },
+            { "빨강", "Red" },
+            { "주황", "Orange" },
+            { " 키를 쓸 수 없어 단축키가 꺼졌습니다.\n설정 창의 편집 모드 버튼을 쓰세요.", " cannot be used, so the shortcut is off.\nUse the Edit mode button in the settings window." },
+            { "WT HUD 실행 중", "WT HUD is running" },
+            { "작업 표시줄 HUD 아이콘 더블클릭 : 설정 창", "Double-click the HUD icon in the taskbar: settings" },
+            { "HUD는 계속 켜져 있습니다.\n작업 표시줄 HUD 아이콘을 더블클릭하면 설정 창이 다시 열립니다.", "The HUD keeps running.\nDouble-click the HUD icon in the taskbar to open the settings again." },
+            { "전투", "Combat" },
+            { "이륙", "Takeoff" },
+            { "착륙", "Landing" },
+            { "접힘 · 전투 · 이륙 · 착륙", "Up · Combat · Takeoff · Landing" },
+            { "접힘 · 전투 · 이륙", "Up · Combat · Takeoff" },
+            { "접힘 · 이륙 · 착륙", "Up · Takeoff · Landing" },
+            { "접힘 · 이륙", "Up · Takeoff" },
+            { "편집 모드", "Edit mode" },
+            { "항목을 마우스로 끌어서 옮기세요.\n항목 오른쪽 클릭 : 색 · 크기 · 숨기기\n끝내려면 ", "Drag the items with the mouse.\nRight-click an item: color · size · hide\nTo finish, press " },
+            { " 를 다시 누르세요.", " again." },
+            { "직접 고르기…", "Custom color…" },
+            { "설정 창 열기", "Open settings" },
+            { "편집 모드 (", "Edit mode (" },
+            { "전체 색 바꾸기", "Change all colors" },
+            { "전체 크기", "Overall size" },
+            { "숨긴 항목 다시 보이기", "Show hidden items" },
+            { "위치·크기 처음대로", "Reset layout" },
+            { "게임 화면이 아닐 때 숨기기", "Hide when the game is not in front" },
+            { "끝내기", "Exit" },
+            { "이 항목 색", "Item color" },
+            { "전체 색 따르기", "Use the HUD color" },
+            { "이 항목 크기", "Item size" },
+            { "크기·길이 처음대로", "Reset size" },
+            { "막대 방향", "Bar direction" },
+            { "가로", "Horizontal" },
+            { "세로", "Vertical" },
+            { "숨기기", "Hide" },
+            { "기체 파괴 속도 (이 속도를 넘으면 기체가 부서짐)", "Break speed (the aircraft breaks above this speed)" },
+            { "기체 파괴 지시속도(km/h)입니다. 이 값의 94%쯤(게임 속도 경고가 뜨는 곳)부터 조준점 아래에 지금 속도와 이 값을 빨갛게 보여 줍니다.\n처음 값 = 게임 경고 속도(WTRTI 비행 자료) × 1.063 (라팔 1458 → 약 1550). 상황마다 달라서 대략적인 값이니, 칸을 눌러 고치면 바로 저장됩니다.", "Indicated speed (km/h) at which the aircraft breaks. From about 94% of it, your speed and this value show in red below the crosshair.\nStart value = game warning speed × 1.063. It is only approximate, so click a cell to change it. Changes are saved at once." },
+            { "기체 ID (게임 정보)", "Aircraft ID (from the game)" },
+            { "이름", "Name" },
+            { "기체 파괴 속도 km/h", "Break speed km/h" },
+            { "지금 타는 기체 줄로 가기 / 추가", "Go to / add my current aircraft" },
+            { "닫기", "Close" },
+            { "지금 기체 정보를 못 받았습니다. 비행 중이거나 격납고에서 기체를 고른 뒤 눌러 주세요.", "No aircraft information yet. Press this in flight, or after picking an aircraft in the hangar." },
+            { "없음", "None" },
+            { "얇게", "Thin" },
+            { "보통", "Medium" },
+            { "굵게", "Thick" },
+            { "아주 굵게", "Extra thick" },
+            { "옅게", "Light" },
+            { "진하게", "Strong" },
+            { "WT HUD 설정", "WT HUD settings" },
+            { "표시 항목", "Items" },
+            { "모양", "Look" },
+            { "적기 링·레이더", "Enemy ring · radar" },
+            { "지상전", "Ground battle" },
+            { "경고", "Alerts" },
+            { "기타", "Other" },
+            { "HUD에 보일 값을 고릅니다 · 글자 = 오른쪽 아래 목록 한 줄, 그림 = 눈금·링", "Choose what the HUD shows · Text = a line in the list at the bottom right, Graphic = scales and ring" },
+            { "켜진 것만 보기", "Only active" },
+            { "항목", "Item" },
+            { "글자", "Text" },
+            { "그림", "Graphic" },
+            { "지금 값", "Now" },
+            { "이상", "Above" },
+            { "이하", "Below" },
+            { "조건", "When" },
+            { "기준값", "Limit" },
+            { "경고: 경고 스위치를 켜고 조건·기준값을 넣으면, 값이 넘어갈 때 빨간색으로 깜박입니다.", "Alert: turn on the Alert switch and set When and Limit. The value blinks red when it crosses the limit." },
+            { "글자 그룹·순서", "Text groups · order" },
+            { "HUD 전체의 색 · 크기 · 글꼴 · 배경", "Color, size, font and background of the whole HUD" },
+            { "색 고르기", "Pick a color" },
+            { "100 % (불투명)", "100 % (solid)" },
+            { "HUD 전체를 반투명하게. 낮을수록 투명 (편집 모드에서는 잘 보이게 100%)", "Makes the whole HUD see-through. Lower = clearer (always 100% in edit mode)" },
+            { "배경 색", "Background" },
+            { "HUD 상자들의 위치와 크기를 처음 상태로 되돌립니다", "Puts all HUD boxes back to their first position and size" },
+            { "HUD 색", "HUD color" },
+            { "글자 크기", "Text size" },
+            { "글꼴", "Font" },
+            { "테두리 굵기", "Outline" },
+            { "배경", "Background" },
+            { "배치", "Layout" },
+            { "투명도", "Opacity" },
+            { "화면 가운데 원과 그 테두리의 적기·레이더 표적 표시", "Circle in the middle of the screen with enemies and radar targets on its edge" },
+            { "화면 가운데로 맞추기", "Center on screen" },
+            { "빨강 ≤", "Red ≤" },
+            { "주황 ≤", "Orng ≤" },
+            { "그보다 멀면 노랑", "Yellow if farther" },
+            { "미니맵 적기 표시 (발견된 적 · 거리 포함)", "Show minimap enemies (spotted enemies, with distance)" },
+            { "레이더 표적 추적 (TWS)", "Track radar targets (TWS)" },
+            { "레이더 화면 맨 위 거리", "Top of radar screen" },
+            { "링 지름", "Ring diameter" },
+            { "거리 색", "Distance colors" },
+            { "적기", "Enemies" },
+            { "레이더", "Radar" },
+            { "하늘 표시가 실제 비행장보다 가운데 쪽이면 값을 올리고, 바깥쪽이면 내리세요", "Raise it if sky marks sit closer to the center than the real airfield, lower it if farther" },
+            { "화면 시야각", "View angle" },
+            { "비행장", "Airfields" },
+            { "레이더 좌우 끝", "Radar L/R edge" },
+            { "게임 레이더 화면 위 \"-100° 100°\" 숫자와 맞추기 · 지금 기체: ", "Match the \"-100° 100°\" numbers above the game radar · Aircraft: " },
+            { "(아직 모름)", "(not known yet)" },
+            { "링에 레이더 적 위치 (하늘색 ◆)", "Radar enemies on ring (blue ◆)" },
+            { "링 표시", "Ring marks" },
+            { "링 아군 (파랑)", "Ring: friendly" },
+            { "링 적 (보라)", "Ring: enemy" },
+            { "하늘 아군 (파랑)", "Sky: friendly" },
+            { "하늘 적 (보라)", "Sky: enemy" },
+            { "적 미니베이스(폭격 지점)도 표시 · 빨간 폭탄, 아군이 나보다 가까우면 검은 폭탄 + X", "Also show enemy minibases · red bomb, or black bomb + X if a teammate is closer" },
+            { "활주로 = 비행장, 폭탄 = 미베 (부수면 사라짐) · 하늘 표시는 표시 항목의 \"비행장 하늘 표시 (AR)\"를 켜야 보입니다", "Runway = airfield, bomb = minibase · Sky marks need \"Airfields in the sky (AR)\" in Items" },
+            { "비행장 표시", "Airfield marks" },
+            { "미니베이스", "Minibases" },
+            { "M 큰 지도에 적기가 있던 칸 빨갛게", "Redden M map cells with enemies" },
+            { "AI 적기 따로 (링에 파랑 · 경고·지도 칸에서 뺌)", "Separate AI (blue on ring, no alerts or cells)" },
+            { "큰 지도", "Big map" },
+            { "탱크를 탔을 때만 쓰는 기능 · 비행기 HUD 와 따로 움직입니다", "Only works while you are in a tank · separate from the aircraft HUD" },
+            { "미니맵에서 사라진 적을 연하게 남기기", "Keep a faint mark where an enemy vanished from the minimap" },
+            { " 초", " s" },
+            { "연하게", "Faint" },
+            { "적 비행기·헬기도 남기기 (세모)", "Also keep enemy planes and helicopters (triangle)" },
+            { "미니맵 다시 찾기", "Find minimap again" },
+            { "다시 찾습니다", "Searching again" },
+            { "마지막으로 보인 자리에 빨간 마름모를 남기고, 시간이 갈수록 더 옅어집니다.\n같은 적이 근처에 다시 보이면 남은 표시는 지워집니다.\n파괴된 적(미니맵에 해골이 뜬 적)은 남기지 않습니다.\n미니맵 자리는 게임 지도 그림과 화면을 비교해 스스로 찾습니다. 미니맵 크기를 바꿨으면 \"다시 찾기\"를 누르세요.", "Leaves a red diamond at the last seen position, which fades over time.\nThe mark is removed when the same enemy shows up nearby again.\nDestroyed enemies (with a skull on the minimap) are not kept.\nThe minimap is found by comparing the game map with the screen. If you changed its size, press \"Find minimap again\"." },
+            { "사라진 적", "Vanished enemies" },
+            { "남기는 시간", "Keep for" },
+            { "진하기", "Strength" },
+            { "비행기", "Aircraft" },
+            { "미니맵", "Minimap" },
+            { "넘으면 빨갛게 깜박이는 값들", "Values that blink red when they cross the limit" },
+            { "기체 파괴 속도 표…", "Break speed table…" },
+            { "기체마다 이 속도의 94%를 넘으면 조준점 아래에 빨간 속도가 뜹니다", "Above 94% of this speed, a red speed value appears below the crosshair" },
+            { "표시 항목에서 경고 고르기", "Choose alerts in Items" },
+            { "항목마다 경고 스위치를 켜고 조건(이상·이하)과 기준값을 넣습니다 · 예: 연료 남은시간(애프터버너) 이하 120", "Turn on Alert for an item, then set When (Above / Below) and Limit · e.g. Fuel time (afterburner) Below 120" },
+            { "과속", "Overspeed" },
+            { "항목별 경고", "Item alerts" },
+            { "언어 · 채팅 · 편집 모드 · HUD 크기 · 플랩", "Language, chat, edit mode, HUD size and flaps" },
+            { "게임 화면이 아닐 때 HUD 숨기기", "Hide the HUD when the game is not in front" },
+            { "프로그램을 켤 때 이 창 열기", "Open this window at start" },
+            { "채팅 자동 번역 (외국어 채팅 → 한글)", "Translate chat automatically (foreign → Korean)" },
+            { "내 채팅 → 영어 복사 키", "My chat → English key" },
+            { "끔", "Off" },
+            { "한글로 쓰고 Enter → 게임 채팅에서 Ctrl+V", "Type in Korean, press Enter → Ctrl+V in the game chat" },
+            { "이 키는 다른 프로그램이 쓰고 있어요", "Another program is using this key" },
+            { "출격할 때 꺼짐", "Off at spawn" },
+            { "출격할 때 켜짐", "On at spawn" },
+            { "키는 \"표시 항목\" 표의 받음각 제한 줄, 그림 칸에서 정합니다. 게임은 이 상태를 알려 주지 않아서 키로 따라갑니다.\n출격할 때마다 이 상태로 돌아갑니다. HUD 표시가 게임과 반대면 이것을 바꿔 맞추세요.", "Set its key in Items, in the Graphic cell of the AoA limiter row. The game does not report this state, so the HUD follows the key.\nIt returns to this state at every spawn. If the HUD shows the opposite of the game, change it here." },
+            { "격자 보기", "Show grid" },
+            { "격자에 붙이기", "Snap to grid" },
+            { "칸 크기", "Cell size" },
+            { "편집 모드에서 화면에 격자를 깔고, 항목을 끌거나 늘릴 때 격자 선에 붙입니다. 노란 선 = 화면 가운데.\n끌 때 Shift 를 누르고 있으면 붙지 않고 자유롭게 움직입니다.", "Shows a grid in edit mode, and items snap to its lines when you move or resize them. Yellow line = screen center.\nHold Shift while dragging to move freely." },
+            { "HUD 크기 맞춤", "HUD scaling" },
+            { "자동 (화면 해상도에 맞춰 줄이고 늘림)", "Automatic (fits the screen resolution)" },
+            { "끔 (2560x1440 기준 크기 그대로)", "Off (same size as on 2560x1440)" },
+            { "직접 배율", "Custom scale" },
+            { "지금 화면 ", "Screen " },
+            { " → HUD 배율 ", " → HUD scale " },
+            { "%  (항목별 크기와 따로 곱해짐)\n", "%  (on top of each item's own size)\n" },
+            { "자동: 1080p 면 75%, 1440p 면 100%. 글자는 2560x1440 때 크기보다 작아지지 않음.\n게임 화면 읽기(RWR·레이더·과속 글자)는 이 설정과 상관없이 실제 해상도에 맞춰 읽습니다.", "Automatic: 75% at 1080p, 100% at 1440p. Text never gets smaller than its 2560x1440 size.\nReading the game screen (RWR, radar, overspeed) always uses the real resolution." },
+            { "플랩 단계", "Flap steps" },
+            { "자동", "Automatic" },
+            { "플랩 키를 누를 때 이 순서로 바뀝니다. 자동 = 기체 자료(WTRTI)에 전투 플랩이 있으면 접힘 · 전투 · 이륙, 없으면 접힘 · 이륙. 직접 고르면 그 기체만 따로 기억", "The flap key steps through these. Automatic = Up · Combat · Takeoff if the aircraft data (WTRTI) has combat flaps, otherwise Up · Takeoff.\nA manual choice is remembered for that aircraft only." },
+            { "아직 탄 기체 없음 (출격하면 고를 수 있음)", "No aircraft flown yet (choose after you spawn)" },
+            { "이 기체: ", "Aircraft: " },
+            { "창 닫기 (HUD는 계속 켜짐)", "Close window (HUD stays on)" },
+            { "HUD 끝내기", "Exit HUD" },
+            { "크기 ", "Size " },
+            { "자동 (글자 색에 맞춰 검정/흰색)", "Automatic (black or white to suit the text)" },
+            { "검정", "Black" },
+            { "짙은 남색", "Dark navy" },
+            { "짙은 초록", "Dark green" },
+            { "회색", "Gray" },
+            { "속도", "Speed" },
+            { "고도·방위", "Altitude · heading" },
+            { "자세·기동", "Attitude · maneuver" },
+            { "엔진", "Engine" },
+            { "조종면·기어", "Controls · gear" },
+            { "귀환", "Return" },
+            { "키 누르기…", "Press…" },
+            { "키 정하기", "Set key" },
+            { "그룹", "Group" },
+            { "그룹 ", "Group " },
+            { "그룹마다 HUD에 상자가 따로 생깁니다.\n편집 모드(F8)에서 상자를 끌어 옮기세요.", "Each group gets its own box on the HUD.\nDrag the boxes in edit mode (F8)." },
+            { "이 그룹에 켜진 글자 항목이 없습니다.\n표시 항목 표에서 \"글자\"를 켜고, 아래 \"옮기기\"로 이 그룹에 넣으세요.", "No active text items in this group.\nTurn on \"Text\" in Items, then use \"Move\" below to put them in this group." },
+            { "▲ 위로", "▲ Up" },
+            { "▼ 아래로", "▼ Down" },
+            { "맨 위로", "To top" },
+            { "맨 아래로", "To bottom" },
+            { "고른 항목을", "Move selected item to" },
+            { "(으)로", "" },
+            { "옮기기", "Move" },
+            { "마우스 4", "Mouse 4" },
+            { "마우스 5", "Mouse 5" },
+            { "휠 클릭", "Wheel click" },
+            { "항목 찾기  (예: 속도, 연료)", "Find an item  (e.g. speed, fuel)" },
+            { "기준값은 숫자로 넣어 주세요.", "The limit must be a number." },
+            { "항목을 고르세요", "Select an item" },
+            { "선택: ", "Selected: " },
+            { "편집 끝내기 (", "Finish editing (" },
+            { "미리보기 끄기", "Stop preview" },
+            { "미리보기", "Preview" },
+            { "●  편집 중 · HUD 상자를 끌어서 옮기세요 (오른쪽 클릭 = 색·크기)", "●  Editing · drag HUD boxes (right-click = color, size)" },
+            { "●  게임 연결 안 됨", "●  Not connected to the game" },
+            { "●  비행 중 · HUD 표시 중", "●  In flight · HUD on" },
+            { "●  격납고 대기 중 · 전투에 들어가면 HUD가 나옵니다", "●  In hangar · the HUD appears in battle" },
+            { "바꾸면 HUD가 잠깐 꺼졌다가 다시 켜집니다", "The HUD restarts for a moment when you change this" },
+            { "WT HUD가 이미 실행 중입니다.\n작업 표시줄 오른쪽 아래의 HUD 아이콘을 확인하세요.", "WT HUD is already running.\nLook for the HUD icon at the bottom right of the taskbar." },
+            { "──── 아래는 한글이 없는 글꼴 ────", "──── Fonts without Korean letters ────" },
+        };
+    }
     static class Program
     {
         [STAThread]
@@ -6954,9 +10019,11 @@ namespace WtHud
             bool created;
             using (Mutex mx = new Mutex(true, "WT_HUD_single_instance", out created))
             {
+                if (!created && Array.IndexOf(args, "--restart") >= 0)
+                    try { created = mx.WaitOne(8000); } catch (AbandonedMutexException) { created = true; }
                 if (!created)
                 {
-                    MessageBox.Show("WT HUD가 이미 실행 중입니다.\n작업 표시줄 오른쪽 아래의 HUD 아이콘을 확인하세요.", "WT HUD");
+                    MessageBox.Show(Lang.T("WT HUD가 이미 실행 중입니다.\n작업 표시줄 오른쪽 아래의 HUD 아이콘을 확인하세요."), "WT HUD");
                     return;
                 }
                 try { N.SetProcessDPIAware(); } catch { }
@@ -6966,6 +10033,7 @@ namespace WtHud
                 AppDomain.CurrentDomain.UnhandledException += delegate (object s, UnhandledExceptionEventArgs e) { Log(e.ExceptionObject as Exception); };
                 if (Array.IndexOf(args, "--quiet") >= 0) App.Quiet = true;
                 if (Array.IndexOf(args, "--edit") >= 0) App.StartEdit = true;
+                int pgAt = Array.IndexOf(args, "--page"), pgN; if (pgAt >= 0 && pgAt + 1 < args.Length && int.TryParse(args[pgAt + 1], out pgN)) App.StartPage = Math.Max(0, Math.Min(5, pgN));
             Application.Run(new App());
             }
         }

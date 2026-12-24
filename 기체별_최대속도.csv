@@ -1,318 +1,323 @@
-﻿기체ID,이름,기체파괴속도_kmh
-j_16,"J-16",1640
-rafale_c_f3,"라팔 C F3",1550
-rafale_m_f3r,"라팔 M F3-R",1550
-ef_2000_block_10,"EF-2000",1650
-ef_2000_aesa,"EF-2000 (AESA)",1650
-ef_2000_fgr4,"EF-2000 Typhoon FGR.4",1650
-ef_2000_typhoon_aesa,"EF-2000 Typhoon (AESA)",1650
-ef_2000a,"F-2000A Typhoon",1650
-ef_2000a_aesa,"F-2000A (AESA) Typhoon",1650
-f_15c_golden_eagle,"F-15C 골든 이글",1660
-f_15ex,"F-15EX",1660
-su_30sm,"Su-30SM",1640
-su_30sm2,"Su-30SM2",1640
-jh_7a,"JH-7A",1410
-jh_7a2,"JH-7A2",1410
-su_30mkk,"Su-30MKK",1640
-mirage_2000_5f,"미라주 2000-5F",1640
-mirage_2000c_s5,"미라주 2000C-S5",1640
-mirage_4000,"미라주 4000",1650
-fa_18c_switzerland,"F/A-18C",1570
-f-4f_kws_lv,"F-4F KWS LV",1550
-mig_29_9_12_germany,"MiG-29 (9-12A)",1670
-mig_29_9_12g,"MiG-29G",1670
-f_16a_block_10_netz_mod,"네츠 (개량형)",1650
-mig_29_9_12_sniper,"MiG-29 스나이퍼",1670
-saab_ja37di_f21,"JA37DI F21",1630
-fa_18c_early,"F/A-18C 초기형",1570
-f_15a,"F-15A",1660
-f_15c_msip2,"F-15C MSIP II",1660
-f_16a_block_10,"F-16A",1650
-f_16c_block_50,"F-16CM",1650
-mig_29_9_12,"MiG-29 (9-12)",1670
-su_27,"Su-27",1640
-su_27sm,"Su-27SM",1640
-su_30mk2v_venezuela,"Su-30MK2 AMV",1640
-f-104g_china,"F-104G",1650
-j_7e,"J-7E",1450
-j_8b,"J-8B",1450
-q_5l,"Q-5L",1340
-f-8e_fn,"F-8E(FN)",1650
-mirage_f1c,"미라주 F1C",1550
-mirage_f1c_200,"미라주 F1C-200",1550
-mirage_3c,"미라주 IIIC",1550
-mirage_3e,"미라주 IIIE",1550
-f-104g,"F-104G",1650
-f-4f_late,"F-4F",1550
-f-5e_switzerland,"F-5E",1550
-mig-21_bis_sau,"MiG-21bis-SAU",1450
-mig-21_mf,"MiG-21MF",1450
-mig_23mla,"MiG-23MLA",1560
-mirage_3s_c70_switzerland,"미라주 IIIS C.70",1550
-a_7h_greece,"A-7H",1330
-nesher,"네셔",1550
-mirage_f1cg_greece,"미라주 F1CG",1550
-f-104s,"F-104S",1650
-f-105d,"F-105D",1670
-f_111a,"F-111A",1720
-f_111f,"F-111F",1720
-f-4c,"F-4C 팬텀 II",1550
-f-4e,"F-4E 팬텀 II",1550
-f-4j,"F-4J 팬텀 II",1550
-f-5e,"F-5E",1550
-f-8e,"F-8E",1650
-mig-21_bis,"MiG-21bis",1450
-mig-21_smt,"MiG-21SMT",1450
-mig_23m,"MiG-23M",1560
-su_17m2,"Su-17M2",1510
-su_17m4,"Su-17M4",1510
-f-100a_china,"F-100A",1450
-f-104a_china,"F-104A",1650
-mig-19j_6a,"J-6A",1340
-f-100d_france,"F-100D",1450
-f-84f_france,"F-84F",1260
-f-86k_late,"F-86K",1260
-alpha_jet_e,"알파제트 E",1200
-f-86_canadair_german,"CL-13A Mk 5",1240
-f-86_cl_13b_mk6,"CL-13B Mk.6",1240
-f-86k_late_german,"F-86K",1260
-mig-17p_lim_5p,"Lim-5P",1220
-mig-19s,"MiG-19S",1340
-hunter_f58a_1971_switzerland,"헌터 F.58A (1971)",1300
-f_102a_greece,"F-102A",1350
-f_86em_greece,"F-86E(M)",1240
-md_454_mystere_4a_iaf,"미스테르 IVA",1240
-so_4050_vautour_2a_israel_iaf,"보투르 IIA",1240
-md_460_sambad,"삼바드",1340
-f-104g_italy,"F-104G",1650
-f-84f_italy,"F-84F",1260
-fiat_g91_y,"G.91 Y",1200
-sagittario_2,"사지타리오 2",1200
-b_66b,"B-66B",1170
-f-100d,"F-100D",1450
-f_101c,"F-101C",1640
-f3h-2,"F3H-2",1450
-f-86f-2,"F-86F-2",1240
-f8u-2,"F8U-2",1650
-mig-17,"MiG-17",1220
-mig-19pt,"MiG-19PT",1340
-mig-21_f13,"MiG-21F-13",1390
-su-7b,"Su-7B",1340
-su-7bkl,"Su-7BKL",1340
-f-84g_china,"F-84G-21-RE",1110
-f-86f-30_china,"F-86F-30 세이버",1240
-il_28_china,"H-5",900
-mig-9_china,"MiG-9",1080
-mig-9_late_china,"MiG-9 후기형",1080
-tu_4_china,"Tu-4",540
-f-84g_france,"F-84G-26-RE",1110
-md_450b_barougan,"M.D.450B 바로강",1090
-md_450b_ouragan,"M.D.450B 우라강",1090
-md_452_mystere_2a,"M.D.452 IIA",1180
-so_4050_vautour_2n_late,"보투르 IIN(M)",1240
-arado-234,"Ar 234 B-2",1060
-he-162a-2,"He 162 A-2",1110
-go229_v3,"Ho 229 V3",1040
-il_28_german,"IL-28",900
-me-163b,"Me 163 B",1110
-mig-15bis_nr23_german,"MiG-15bis",1200
-f-84g_greece,"F-84G-16-RE",1110
-md_450b_ouragan_iaf,"M.D.450B 우라강",1090
-meteor_nfmk13,"미티어 NF.13",1060
-f-86_cl_13_mk4_italy,"CL-13 Mk.4",1190
-f-84g_italy,"F-84G-21-RE",1110
-fiat_g91_ps,"G.91 선행 양산형",1070
-mb_326k,"MB-326K",1010
-vampire_fb52a_italy,"뱀파이어 FB.52A",940
-f2h-2,"F2H-2",1060
-f-80a,"F-80A-5",1050
-f-80,"F-80C-10",1050
-f-84b,"F-84B-26",1110
-f-86a-5,"F-86A-5",1190
-f9f-2,"F9F-2",1060
-mig-15_ns23,"MiG-15",1200
-mig-9,"MiG-9",1080
-su-9,"Su-9",1090
-tu_14t,"Tu-14T",950
-tu_4,"Tu-4",540
-douglas_ad_4_france,"AD-4",850
-f4u-7,"F4U-7",940
-f6f-5n_france,"F6F-5N",910
-f8f1b_france,"F8F-1B",880
-seafire_mk3_france,"시파이어 LF Mk.III",810
-sea_fury_fb51,"시퓨리 FB 51",880
-bf-109g-14,"Bf 109 G-14",840
-bf-109g-2,"Bf 109 G-2 사막형",840
-bf-109k-4,"Bf 109 K-4",840
-fw-190a-5_cannons,"Fw 190 A-5",970
-mc-205_serie3,"C.205 세리에 3",900
-g_55_serie1,"G.55 세리에 1",890
-g_56,"G.56",890
-re_2005_serie0,"Re.2005 세리에 0",850
+﻿기체ID,이름,기체파괴속도_kmh,경고시작_kmh
 saab_a21a_3,"A21A-3",730
-bf-109g-2_finland,"Bf 109 G-2",840
-saab_j21a_1,"J21A-1",730
-b-17g,"B-17G-60-VE",550
-b-29,"B-29A-BN",540
-f-82e,"F-82E",910
-f8f1b,"F8F-1B",880
-p-51d-30_usaaf_korea,"P-51D-30",970
-p-51h-5_na,"P-51H-5-NA",940
-i_225,"I-225",870
-la-7b-20,"La-7B-20",780
-la-9,"La-9",900
-tu-2,"Tu-2S (7)",960
-b_25j_30_china,"B-25J-30",630
-ki_44_2_hei_china,"Ki-44-II 병",900
-ki_61_1a_otsu_china,"Ki-61-I 을",900
-p-38l_1_china_rocaf,"P-38L-1",840
-p-51d-20_china,"P-51D-20",960
-p-51k,"P-51K",970
-mosquito_fb_mk26_china,"모스키토 FB. Mk.26",770
-mb_157,"M.B.157",860
-p-63c-5_france,"P-63C-5",940
-sb2c_5_france,"SB2C-5",700
-vb_10_02,"VB.10-02",870
-vb_10c1,"VB.10C-1",870
-firefly_mk4_netherlands,"파이어플라이 F Mk IV",770
-bf-109f-4,"Bf 109 F-4",840
-bf-109f-4_trop,"Bf 109 F-4 사막형",840
-bf-110g-2,"Bf 110 G-2",790
-fw-190a-4,"Fw 190 A-4",970
-fw-190d-9,"Fw 190 D-9",970
-me-410a-1,"Me 410 A-1",800
-fw_190a_8_mistel,"미스텔 2",970
-mc-202_ec,"C.202EC",870
-mc-205_n2,"C.205N2",900
-g_55_serie1_ss0,"G.55 소토세리에 0",890
-p-47d_30_italy,"P-47D-30",940
-re_2001_cn,"Re.2001 CN",790
-sm_92,"SM.92",900
-saab_b18b,"B18B",670
-ffvs_j22_b,"J22-B",710
-p-51d-20-na_j26,"J26",960
-saab_t18b_1,"T18B",670
-mosquito_f_mk2_norway,"모스키토 F.Mk.II",770
-mosquito_fb_mk6_norway,"모스키토 FB Mk VI",770
-b-17e,"B-17E",550
-b_26b_c,"B-26B",630
-f4u-4,"F4U-4",940
-f6f-5n,"F6F-5N",910
-f8f1,"F8F-1",880
-p-38j,"P-38J-15",840
-p-47d-28,"P-47D-28",940
-p-63a-10,"P-63A-10",940
-p-63a-5,"P-63A-5",940
-pb4y-2,"PB4Y-2",640
-i_185_m71_standard,"I-185 (M-71)",850
-i_185_m82,"I-185 (M-82)",850
-la-5fn,"La-5FN",780
-la-7,"La-7",780
-pe-2-110,"Pe-2-110",810
-pe-8_m82,"Pe-8",570
-er-2_m105_mv3,"Yer-2 (M-105)",590
 a_29_hudson,"A-29",600
-db_3a_china,"DB-3A",640
-i-16_type10_china,"I-16 10식",740
-p1y1_mod11_china,"P1Y1 11형",720
-p-40e_china,"P-40E-1",870
-p-66,"P-66",770
 a-35b,"A-35B",750
-f6f-5_france,"F6F-5",910
-mb_175t,"M.B.175T",720
-ms_410c1,"M.S.410",800
-vg_33,"V.G.33C-1",850
-fokker_d23,"포커 D.XXIII",690
-fokker_g1a,"포커 G.IA",650
-potez_630,"포테즈 630",490
+p-51_a-36,"A-36",910
+a_7h_greece,"A-7H",1330
+douglas_ad_4_france,"AD-4",850
+arado-234,"Ar 234 B-2",1060
+saab_b17b,"B17B",660
+b-17e,"B-17E",550
+b-17g,"B-17G-60-VE",550
+saab_b18b,"B18B",670
+b_25j_1,"B-25J-1",630
+b_25j_20,"B-25J-20",630
+b_25j_30_china,"B-25J-30",630
+b_26b_c,"B-26B",630
+b-29,"B-29A-BN",540
+b_34,"B-34",670
+saab_b3c,"B3C",460
+b_66b,"B-66B",1170
+ba_65_k14_l,"Ba.65 (K.14) L",630
+bb-1,"BB-1",580
 bf-109e-1,"Bf 109 E-1",840
 bf-109e-3,"Bf 109 E-3",840
 bf-109f-1,"Bf 109 F-1",840
+bf-109f-4,"Bf 109 F-4",840
+bf-109f-4_trop,"Bf 109 F-4 사막형",840
+bf-109g-14,"Bf 109 G-14",840
+bf-109g-2_finland,"Bf 109 G-2",840
+bf-109g-2,"Bf 109 G-2 사막형",840
+bf-109k-4,"Bf 109 K-4",840
 bf-110c-4,"Bf 110 C-7",760
-c_3604,"C-3604",720
-do_217n_1,"Do 217 N-1",740
-fw-190a-1,"Fw 190 A-1",970
-fw_200c_1,"Fw 200 C-1",480
-he-111h-6,"He 111 H-6",510
-he_112b_0,"He 112 B-0",780
-hs-129b-3,"Hs 129 B-3",670
-ju-87d-3,"Ju 87 D-3",780
-ju-88a-1,"Ju 88 A-1",720
-ju-88c-6,"Ju 88 C-6",720
+bf-110g-2,"Bf 110 G-2",790
+bf2c_1,"BF2C-1",640
 mc200_serie3_italy,"C.200 세리에 3",900
 mc-202_italy,"C.202",900
-ju-87d-3_italy,"Ju 87 D-3",780
-re_2001_serie1,"Re.2001 세리에 1",790
-re_2002_early,"Re.2002 초기형",790
-sm_91,"SM.91",900
-wm_23,"WM-23",690
-p-51_a-36,"A-36",910
-b_25j_1,"B-25J-1",630
-b_25j_20,"B-25J-20",630
-b_34,"B-34",670
-f2a-3,"F2A-3",810
-f4f-3,"F4F-3",880
-f4u-1a,"F4U-1A",940
-p-36g,"P-36G 호크",820
-p-38e,"P-38E",840
-p-39n,"P-39N-0",940
-p-400,"P-400",940
-p-40e,"P-40E-1",870
-p-51c-10-nt,"P-51C-10",910
-db_3b,"DB-3B",640
-i-16_type27,"I-16 27식",740
-la-5_type37_early,"La-5",780
-lagg-3-35,"LaGG-3-35",740
-lagg-3-8,"LaGG-3-8",740
-mig_3_series_1_15_bk_pod,"MiG-3-15 (BK)",720
-nimrod_mk1,"님로드 Mk I",640
-fury_mk1,"퓨리 Mk I",640
-fury_mk2,"퓨리 Mk II",640
-cw_21,"CW-21",780
-i-15bis_china,"I-15bis",620
-ki-27_otsu_china,"Ki-27 을",590
-v_11g,"V-11",660
-v_12d,"V-12D",720
-gladiator_mk1_china,"글래디에이터 I",600
-martin_139wc,"마틴 139WC",600
+mc-202_ec,"C.202EC",870
+mc-205_serie3,"C.205 세리에 3",900
+mc-205_n2,"C.205N2",900
 caudron_cr714,"C.R.714",780
+c_3604,"C-3604",720
+f-86_cl_13_mk4_italy,"CL-13 Mk.4",1190
+f-86_canadair_german,"CL-13A Mk 5",1240
+f-86_cl_13b_mk6,"CL-13B Mk.6",1240
+cr_32,"CR.32",630
+cr_32_quater,"CR.32 콰터",630
+fiat_cr42_italy,"CR.42",610
+cw_21,"CW-21",780
 d_371,"D.371",600
 d_373,"D.373",670
 d_500,"D.500",610
 d_501,"D.501",610
-v_156_f,"V-156-F",790
+db_3a_china,"DB-3A",640
+db_3b,"DB-3B",640
 do_17z_7,"Do 17 Z-7",660
+do_217n_1,"Do 217 N-1",740
+ef_2000_block_10,"EF-2000",1650
+ef_2000_aesa,"EF-2000 (AESA)",1650
+ef_2000_typhoon_aesa,"EF-2000 Typhoon (AESA)",1650
+ef_2000_fgr4,"EF-2000 Typhoon FGR.4",1650
+fa_18c_switzerland,"F/A-18C",1570
+fa_18c_early,"F/A-18C 초기형",1570
+f-100a_china,"F-100A",1450
+f-100d,"F-100D",1450
+f-100d_france,"F-100D",1450
+f_101c,"F-101C",1640
+f_102a_greece,"F-102A",1350
+f-104a_china,"F-104A",1650
+f-104g_china,"F-104G",1650
+f-104g,"F-104G",1650
+f-104g_italy,"F-104G",1650
+f-104s,"F-104S",1650
+f-105d,"F-105D",1670
+f_111a,"F-111A",1720
+f_111f,"F-111F",1720
+f_15a,"F-15A",1660
+f_15c_msip2,"F-15C MSIP II",1660
+f_15c_golden_eagle,"F-15C 골든 이글",1660
+f_15ex,"F-15EX",1660
+f_16a_block_10,"F-16A",1650
+f_16c_block_50,"F-16CM",1650
+ef_2000a_aesa,"F-2000A (AESA) Typhoon",1650
+ef_2000a,"F-2000A Typhoon",1650
+f2a-3,"F2A-3",810
+f2h-2,"F2H-2",1060
+f_35*,"F-35 (모든 나라)",1500,1400
+f_35a,"F-35A",1500,1400
+f_35b,"F-35B",1500,1400
+f3f-2_galer,"F3F-2 게일러 탑승기",860
+f3h-2,"F3H-2",1450
+f-4c,"F-4C 팬텀 II",1550
+f-4e,"F-4E 팬텀 II",1550
+f-4f_late,"F-4F",1550
+f-4f_kws_lv,"F-4F KWS LV",1550
+f4f-3,"F4F-3",880
+f-4j,"F-4J 팬텀 II",1550
+f4u-1a,"F4U-1A",940
+f4u-4,"F4U-4",940
+f4u-7,"F4U-7",940
+f-5e,"F-5E",1550
+f-5e_switzerland,"F-5E",1550
+f6f-5_france,"F6F-5",910
+f6f-5n_france,"F6F-5N",910
+f6f-5n,"F6F-5N",910
+f-80a,"F-80A-5",1050
+f-80,"F-80C-10",1050
+f-82e,"F-82E",910
+f-84b,"F-84B-26",1110
+f-84f_italy,"F-84F",1260
+f-84f_france,"F-84F",1260
+f-84g_greece,"F-84G-16-RE",1110
+f-84g_italy,"F-84G-21-RE",1110
+f-84g_china,"F-84G-21-RE",1110
+f-84g_france,"F-84G-26-RE",1110
+f-86a-5,"F-86A-5",1190
+f_86em_greece,"F-86E(M)",1240
+f-86f-2,"F-86F-2",1240
+f-86f-30_china,"F-86F-30 세이버",1240
+f-86k_late,"F-86K",1260
+f-86k_late_german,"F-86K",1260
+f-8e,"F-8E",1650
+f-8e_fn,"F-8E(FN)",1650
+f8f1,"F8F-1",880
+f8f1b,"F8F-1B",880
+f8f1b_france,"F8F-1B",880
+f8u-2,"F8U-2",1650
+f9f-2,"F9F-2",1060
+fw-190a-1,"Fw 190 A-1",970
+fw-190a-4,"Fw 190 A-4",970
+fw-190a-5_cannons,"Fw 190 A-5",970
+fw-190d-9,"Fw 190 D-9",970
+fw_200c_1,"Fw 200 C-1",480
+g_55_serie1,"G.55 세리에 1",890
+g_55_serie1_ss0,"G.55 소토세리에 0",890
+g_56,"G.56",890
+fiat_g91_y,"G.91 Y",1200
+fiat_g91_ps,"G.91 선행 양산형",1070
+il_28_china,"H-5",900
+he-111h-6,"He 111 H-6",510
 he_112a_0,"He 112 A-0",720
+he_112b_0,"He 112 B-0",780
 he_112v_5,"He 112 V-5",720
+he-162a-2,"He 162 A-2",1110
 he51a1,"He 51 A-1",530
 he51b1,"He 51 B-1",580
 he51c1,"He 51 C-1",580
-ba_65_k14_l,"Ba.65 (K.14) L",630
-cr_32,"CR.32",630
-cr_32_quater,"CR.32 콰터",630
-fiat_cr42_italy,"CR.42",610
-ro_44,"Ro.44",430
-s_81_ar125,"S.81",560
-ki_10_1,"Ki-10-I",640
-ki_10_1_commander,"Ki-10-I 지휘기",640
-ki_10_2,"Ki-10-II",640
-saab_b17b,"B17B",660
-saab_b3c,"B3C",460
-fiat_cr42_j11,"J11",610
-j6b,"J6B",600
-gladiator_j8a,"J8A",640
-saab_b17bs,"S17BS",530
-he_115a_2_sweden,"T 2",510
-fokker_d21_serie3_finland,"포커 D.XXI-3",780
-bf2c_1,"BF2C-1",640
-f3f-2_galer,"F3F-2 게일러 탑승기",860
-p-26a_34_m2,"P-26A-34 M2",540
-p-36a,"P-36A 호크",720
-bb-1,"BB-1",580
+go229_v3,"Ho 229 V3",1040
+hs-129b-3,"Hs 129 B-3",670
 i-15_1935,"I-15 M-22",600
 i-15_1935_moscow,"I-15 M-25",600
 i-15_1934,"I-15 WR",600
 i-153_m62,"I-153 M-62",620
+i-15bis_china,"I-15bis",620
 i-15bis,"I-15bis",620
+i-16_type10_china,"I-16 10식",740
+i-16_type27,"I-16 27식",740
+i_185_m71_standard,"I-185 (M-71)",850
+i_185_m82,"I-185 (M-82)",850
+i_225,"I-225",870
+il_28_german,"IL-28",900
+fiat_cr42_j11,"J11",610
+j_16,"J-16",1640
+saab_j21a_1,"J21A-1",730
+ffvs_j22_b,"J22-B",710
+p-51d-20-na_j26,"J26",960
+mig-19j_6a,"J-6A",1340
+j6b,"J6B",600
+j_7e,"J-7E",1450
+gladiator_j8a,"J8A",640
+j_8b,"J-8B",1450
+saab_ja37di_f21,"JA37DI F21",1630
+jh_7a,"JH-7A",1410
+jh_7a2,"JH-7A2",1410
+ju-87d-3_italy,"Ju 87 D-3",780
+ju-87d-3,"Ju 87 D-3",780
+ju-88a-1,"Ju 88 A-1",720
+ju-88c-6,"Ju 88 C-6",720
+ki_10_1,"Ki-10-I",640
+ki_10_1_commander,"Ki-10-I 지휘기",640
+ki_10_2,"Ki-10-II",640
+ki-27_otsu_china,"Ki-27 을",590
+ki_44_2_hei_china,"Ki-44-II 병",900
+ki_61_1a_otsu_china,"Ki-61-I 을",900
+la-5_type37_early,"La-5",780
+la-5fn,"La-5FN",780
+la-7,"La-7",780
+la-7b-20,"La-7B-20",780
+la-9,"La-9",900
+lagg-3-35,"LaGG-3-35",740
+lagg-3-8,"LaGG-3-8",740
+mig-17p_lim_5p,"Lim-5P",1220
+mb_157,"M.B.157",860
+mb_175t,"M.B.175T",720
+md_450b_barougan,"M.D.450B 바로강",1090
+md_450b_ouragan,"M.D.450B 우라강",1090
+md_450b_ouragan_iaf,"M.D.450B 우라강",1090
+md_452_mystere_2a,"M.D.452 IIA",1180
+ms_410c1,"M.S.410",800
+mb_326k,"MB-326K",1010
+me-163b,"Me 163 B",1110
+me-410a-1,"Me 410 A-1",800
+mig-15_ns23,"MiG-15",1200
+mig-15bis_nr23_german,"MiG-15bis",1200
+mig-17,"MiG-17",1220
+mig-19pt,"MiG-19PT",1340
+mig-19s,"MiG-19S",1340
+mig-21_bis,"MiG-21bis",1450
+mig-21_bis_sau,"MiG-21bis-SAU",1450
+mig-21_f13,"MiG-21F-13",1390
+mig-21_mf,"MiG-21MF",1450
+mig-21_smt,"MiG-21SMT",1450
+mig_23m,"MiG-23M",1560
+mig_23mla,"MiG-23MLA",1560
+mig_29_9_12,"MiG-29 (9-12)",1670
+mig_29_9_12_germany,"MiG-29 (9-12A)",1670
+mig_29_9_12_sniper,"MiG-29 스나이퍼",1670
+mig_29_9_12g,"MiG-29G",1670
+mig_3_series_1_15_bk_pod,"MiG-3-15 (BK)",720
+mig-9,"MiG-9",1080
+mig-9_china,"MiG-9",1080
+mig-9_late_china,"MiG-9 후기형",1080
+p1y1_mod11_china,"P1Y1 11형",720
+p-26a_34_m2,"P-26A-34 M2",540
+p-36a,"P-36A 호크",720
+p-36g,"P-36G 호크",820
+p-38e,"P-38E",840
+p-38j,"P-38J-15",840
+p-38l_1_china_rocaf,"P-38L-1",840
+p-39n,"P-39N-0",940
+p-400,"P-400",940
+p-40e,"P-40E-1",870
+p-40e_china,"P-40E-1",870
+p-47d-28,"P-47D-28",940
+p-47d_30_italy,"P-47D-30",940
+p-51c-10-nt,"P-51C-10",910
+p-51d-20_china,"P-51D-20",960
+p-51d-30_usaaf_korea,"P-51D-30",970
+p-51h-5_na,"P-51H-5-NA",940
+p-51k,"P-51K",970
+p-63a-10,"P-63A-10",940
+p-63a-5,"P-63A-5",940
+p-63c-5_france,"P-63C-5",940
+p-66,"P-66",770
+pb4y-2,"PB4Y-2",640
+pe-2-110,"Pe-2-110",810
+pe-8_m82,"Pe-8",570
+q_5l,"Q-5L",1340
+re_2001_cn,"Re.2001 CN",790
+re_2001_serie1,"Re.2001 세리에 1",790
+re_2002_early,"Re.2002 초기형",790
+re_2005_serie0,"Re.2005 세리에 0",850
+ro_44,"Ro.44",430
+s_81_ar125,"S.81",560
+saab_b17bs,"S17BS",530
+sb2c_5_france,"SB2C-5",700
+sm_91,"SM.91",900
+sm_92,"SM.92",900
+su_17m2,"Su-17M2",1510
+su_17m4,"Su-17M4",1510
+su_27,"Su-27",1640
+su_27sm,"Su-27SM",1640
+su_30mk2v_venezuela,"Su-30MK2 AMV",1640
+su_30mkk,"Su-30MKK",1640
+su_30sm,"Su-30SM",1640
+su_30sm2,"Su-30SM2",1640
+su-7b,"Su-7B",1340
+su-7bkl,"Su-7BKL",1340
+su-9,"Su-9",1090
+he_115a_2_sweden,"T 2",510
+saab_t18b_1,"T18B",670
+tu_14t,"Tu-14T",950
+tu-2,"Tu-2S (7)",960
+tu_4,"Tu-4",540
+tu_4_china,"Tu-4",540
+vg_33,"V.G.33C-1",850
+v_11g,"V-11",660
+v_12d,"V-12D",720
+v_156_f,"V-156-F",790
+vb_10_02,"VB.10-02",870
+vb_10c1,"VB.10C-1",870
+wm_23,"WM-23",690
+er-2_m105_mv3,"Yer-2 (M-105)",590
+gladiator_mk1_china,"글래디에이터 I",600
+nesher,"네셔",1550
+f_16a_block_10_netz_mod,"네츠 (개량형)",1650
+nimrod_mk1,"님로드 Mk I",640
+rafale_c_f3,"라팔 C F3",1550
 rafale_eg_greece,"라팔 EG",1550
+rafale_m_f3r,"라팔 M F3-R",1550
+martin_139wc,"마틴 139WC",600
+mosquito_f_mk2_norway,"모스키토 F.Mk.II",770
+mosquito_fb_mk6_norway,"모스키토 FB Mk VI",770
+mosquito_fb_mk26_china,"모스키토 FB. Mk.26",770
+mirage_2000_5f,"미라주 2000-5F",1640
+mirage_2000c_s5,"미라주 2000C-S5",1640
+mirage_4000,"미라주 4000",1650
+mirage_f1c,"미라주 F1C",1550
+mirage_f1c_200,"미라주 F1C-200",1550
+mirage_f1cg_greece,"미라주 F1CG",1550
+mirage_3c,"미라주 IIIC",1550
+mirage_3e,"미라주 IIIE",1550
+mirage_3s_c70_switzerland,"미라주 IIIS C.70",1550
+md_454_mystere_4a_iaf,"미스테르 IVA",1240
+fw_190a_8_mistel,"미스텔 2",970
+meteor_nfmk13,"미티어 NF.13",1060
+vampire_fb52a_italy,"뱀파이어 FB.52A",940
+so_4050_vautour_2a_israel_iaf,"보투르 IIA",1240
+so_4050_vautour_2n_late,"보투르 IIN(M)",1240
+sagittario_2,"사지타리오 2",1200
+md_460_sambad,"삼바드",1340
+seafire_mk3_france,"시파이어 LF Mk.III",810
+sea_fury_fb51,"시퓨리 FB 51",880
+alpha_jet_e,"알파제트 E",1200
+firefly_mk4_netherlands,"파이어플라이 F Mk IV",770
+fokker_d21_serie3_finland,"포커 D.XXI-3",780
+fokker_d23,"포커 D.XXIII",690
+fokker_g1a,"포커 G.IA",650
+potez_630,"포테즈 630",490
+fury_mk1,"퓨리 Mk I",640
+fury_mk2,"퓨리 Mk II",640
+hunter_f58a_1971_switzerland,"헌터 F.58A (1971)",1300
+su_35s,"SU-35S",1600
+mig_29k_india,"mig_29k_india",1550
